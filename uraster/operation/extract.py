@@ -43,9 +43,12 @@ except ImportError:
 
 from uraster.classes.sraster import SRaster
 from uraster.utility import (
+    DEFAULT_POLAR_LATITUDE_THRESHOLD,
+    get_polar_spatial_reference,
     get_polygon_list,
     get_safe_max_workers,
     get_unique_values_from_rasters,
+    is_polar_cell,
     setup_logger,
 )
 
@@ -248,6 +251,9 @@ def _clip_single_polygon(
 
     pPolygonWKT_file = None
     srs_wgs84 = None
+    srs_polar = None
+    coord_trans = None
+    polygon_polar = None
     pFeature_clip = None
     pLayer_clip = None
     pDataset_clip = None
@@ -256,6 +262,7 @@ def _clip_single_polygon(
 
     try:
         srs_wgs84 = osr.SpatialReference()
+        srs_wgs84.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
         srs_wgs84.ImportFromEPSG(4326)
 
         polygon = ogr.CreateGeometryFromWkt(sWkt)
@@ -278,7 +285,92 @@ def _clip_single_polygon(
                     f"Cannot fix invalid geometry for feature {iCellid}",
                 )
 
+        # Determine the mesh spatial reference
+        srs_mesh = srs_wgs84
+        cutline_srs_val = gdal_warp_options_base.get("cutlineSRS")
+        if cutline_srs_val:
+            srs_mesh = osr.SpatialReference()
+            srs_mesh.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            try:
+                srs_mesh.ImportFromWkt(cutline_srs_val)
+            except Exception:
+                srs_mesh = srs_wgs84
+
+        polar_threshold = gdal_warp_options_base.get(
+            "dLatitude_polar_threshold", DEFAULT_POLAR_LATITUDE_THRESHOLD
+        )
+
+        # Check if cell is in polar region (Arctic or Antarctic)
+        is_polar, polar_hemisphere = is_polar_cell(
+            polygon, srs_mesh=srs_mesh, polar_lat_threshold=polar_threshold
+        )
+
         gdal_warp_options = gdal_warp_options_base.copy()
+        # Remove custom helper keys not recognized by GDAL Warp
+        gdal_warp_options.pop("dLatitude_polar_threshold", None)
+        dRaster_res_m = gdal_warp_options.pop("dRaster_resolution_meter", None)
+        gdal_warp_options.pop("is_raster_geographic", None)
+
+        srs_cutline = srs_mesh
+        polygon_to_clip = polygon
+
+        # On-the-fly projection switching for polar cells
+        if is_polar and polar_hemisphere in ("north", "south"):
+            try:
+                srs_polar = get_polar_spatial_reference(polar_hemisphere)
+                coord_trans = osr.CoordinateTransformation(srs_mesh, srs_polar)
+                polygon_polar = polygon.Clone()
+                status = polygon_polar.Transform(coord_trans)
+                if status == 0:
+                    if not polygon_polar.IsValid():
+                        polygon_polar = polygon_polar.Buffer(0)
+                    if (
+                        polygon_polar is not None
+                        and polygon_polar.IsValid()
+                        and not polygon_polar.IsEmpty()
+                    ):
+                        polygon_to_clip = polygon_polar
+                        srs_cutline = srs_polar
+                        wkt_polar = srs_polar.ExportToWkt()
+                        gdal_warp_options["dstSRS"] = wkt_polar
+                        gdal_warp_options["cutlineSRS"] = wkt_polar
+
+                        # Convert resolution to meters for polar stereographic projection
+                        if dRaster_res_m is not None and dRaster_res_m > 0:
+                            gdal_warp_options["xRes"] = float(dRaster_res_m)
+                            gdal_warp_options["yRes"] = float(dRaster_res_m)
+                        else:
+                            base_xres = gdal_warp_options.get("xRes")
+                            base_yres = gdal_warp_options.get("yRes")
+                            if base_xres is not None and base_xres < 5.0:
+                                lat_std = 71.0 if polar_hemisphere == "north" else -71.0
+                                gdal_warp_options["xRes"] = abs(
+                                    float(degree_to_meter(base_xres, latitude=lat_std))
+                                )
+                                gdal_warp_options["yRes"] = abs(
+                                    float(
+                                        degree_to_meter(
+                                            (
+                                                base_yres
+                                                if base_yres is not None
+                                                else base_xres
+                                            ),
+                                            latitude=lat_std,
+                                        )
+                                    )
+                                )
+
+                        if iFlag_verbose_in:
+                            logger.info(
+                                f"Feature {iCellid}: switched on the fly to {polar_hemisphere.capitalize()} Polar projection (EPSG:{srs_polar.GetAuthorityCode(None)})"
+                            )
+            except Exception as e_polar:
+                logger.warning(
+                    f"Could not transform feature {iCellid} to polar projection: {e_polar}; using base projection"
+                )
+                srs_cutline = srs_mesh
+                polygon_to_clip = polygon
+
         pPolygonWKT_file = f"/vsimem/polygon_wkt_{iCellid}_{iFeature_idx}.shp"
         pDataset_clip = pDriver_shp.CreateDataSource(pPolygonWKT_file)
         if pDataset_clip is None:
@@ -290,7 +382,7 @@ def _clip_single_polygon(
             )
 
         pLayer_clip = pDataset_clip.CreateLayer(
-            "polygon", geom_type=ogr.wkbPolygon, srs=srs_wgs84
+            "polygon", geom_type=ogr.wkbPolygon, srs=srs_cutline
         )
         if pLayer_clip is None:
             return (
@@ -301,7 +393,7 @@ def _clip_single_polygon(
             )
 
         pFeature_clip = ogr.Feature(pLayer_clip.GetLayerDefn())
-        pFeature_clip.SetGeometry(polygon)
+        pFeature_clip.SetGeometry(polygon_to_clip)
         pLayer_clip.CreateFeature(pFeature_clip)
         pDataset_clip.FlushCache()
 
@@ -382,6 +474,21 @@ def _clip_single_polygon(
         try:
             if srs_wgs84 is not None:
                 srs_wgs84 = None
+        except Exception:
+            pass
+        try:
+            if srs_polar is not None:
+                srs_polar = None
+        except Exception:
+            pass
+        try:
+            if coord_trans is not None:
+                coord_trans = None
+        except Exception:
+            pass
+        try:
+            if polygon_polar is not None:
+                polygon_polar = None
         except Exception:
             pass
         try:
@@ -1272,6 +1379,8 @@ def run_remap(
     iFeature_parallel_threshold=10000,
     sField_unique_id="cellid",
     n_workers=None,
+    iFlag_polar_in=0,
+    dLatitude_polar_threshold=DEFAULT_POLAR_LATITUDE_THRESHOLD,
 ):
     """
     Perform zonal statistics by clipping raster data to mesh polygons.
@@ -1623,6 +1732,9 @@ def run_remap(
         "srcSRS": sRaster_source_srs,
         "cutlineSRS": pSpatialRef_target.ExportToWkt(),
         "warpOptions": ["CUTLINE_ALL_TOUCHED=TRUE"],
+        "dLatitude_polar_threshold": dLatitude_polar_threshold,
+        "dRaster_resolution_meter": dRaster_resolution_meter,
+        "is_raster_geographic": is_raster_geographic,
     }
 
     logger.info("run_remap: Starting main feature processing loop...")
@@ -1971,6 +2083,8 @@ def extract_raster_by_mesh(
     n_workers: Optional[int] = None,
     iFeature_parallel_threshold: int = 10000,
     iFlag_verbose_in: bool = False,
+    iFlag_polar_in: int = 0,
+    dLatitude_polar_threshold: float = DEFAULT_POLAR_LATITUDE_THRESHOLD,
 ) -> Dict[Union[int, str], np.ndarray]:
     """
     Extract raw valid raster pixel arrays for each polygon in the mesh.
@@ -2204,6 +2318,9 @@ def extract_raster_by_mesh(
         "srcSRS": sRaster_source_srs,
         "cutlineSRS": pSpatialRef_target.ExportToWkt(),
         "warpOptions": ["CUTLINE_ALL_TOUCHED=TRUE"],
+        "dLatitude_polar_threshold": dLatitude_polar_threshold,
+        "dRaster_resolution_meter": dRaster_resolution_meter,
+        "is_raster_geographic": is_raster_geographic,
     }
 
     gdal_warp_options_serial = gdal_warp_options_base.copy()

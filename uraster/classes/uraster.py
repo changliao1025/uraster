@@ -65,6 +65,9 @@ class URaster:
         self.aConfig = aConfig
 
         self.iFlag_polar = aConfig.get("iFlag_polar", 0)  # Default to 0 (non-polar)
+        self.dLatitude_polar_threshold = float(
+            aConfig.get("dLatitude_polar_threshold", 60.0)
+        )
         self.iFlag_global = aConfig.get("iFlag_global", 1)  # Default to 1 (global)
         self.iFlag_discrete = aConfig.get(
             "iFlag_discrete", 0
@@ -424,7 +427,37 @@ class URaster:
         if iFlag_verbose_in:
             logger.info("All raster files exist and are readable")
 
-        # Phase 2: Process and convert rasters to WGS84
+        # Check if mesh or configuration indicates high latitude / polar region
+        has_polar_cells = False
+        polar_hemisphere = "north"
+        if getattr(self, "iFlag_polar", 0):
+            has_polar_cells = True
+        elif self.sFilename_source_mesh and os.path.exists(self.sFilename_source_mesh):
+            try:
+                pDataset_mesh = ogr.Open(self.sFilename_source_mesh, 0)
+                if pDataset_mesh is not None:
+                    pLayer_m = pDataset_mesh.GetLayer(0)
+                    extent_m = pLayer_m.GetExtent()  # (minX, maxX, minY, maxY)
+                    if (
+                        extent_m[3] >= self.dLatitude_polar_threshold
+                        or extent_m[2] <= -self.dLatitude_polar_threshold
+                    ):
+                        has_polar_cells = True
+                        if (
+                            extent_m[3] >= self.dLatitude_polar_threshold
+                            and extent_m[2] >= -30.0
+                        ):
+                            polar_hemisphere = "north"
+                        elif (
+                            extent_m[2] <= -self.dLatitude_polar_threshold
+                            and extent_m[3] <= 30.0
+                        ):
+                            polar_hemisphere = "south"
+                    pDataset_mesh = None
+            except Exception:
+                pass
+
+        # Phase 2: Process and prepare rasters (preserve polar projections or convert if needed)
         aFilename_source_raster_out = []
 
         # Create WGS84 spatial reference for comparison
@@ -475,15 +508,76 @@ class URaster:
                     )
                     return None
 
-                # Check if coordinate system matches WGS84
-                if pRaster.pSpatialRef_wkt == wkt_wgs84:
+                # Check if raster is already in a polar projection
+                is_polar_raster, raster_hemi = utility.is_polar_spatial_reference(
+                    pRaster.pSpatialRef
+                )
+
+                if is_polar_raster:
+                    # If raster is in a polar projection, do NOT convert to WGS84
+                    if iFlag_verbose_in:
+                        logger.info(
+                            f"  ✓ Raster is already in {raster_hemi.capitalize()} Polar projection ({pRaster.pSpatialRef.GetName() if pRaster.pSpatialRef else 'Polar'}) - preserving polar projection"
+                        )
+                    aFilename_source_raster_out.append(sFilename_raster_in)
+                    pExtent = (
+                        pRaster.aExtent_wgs84
+                        if pRaster.aExtent_wgs84
+                        else pRaster.aExtent
+                    )
+                    aExtent.append(pExtent)
+                elif pRaster.pSpatialRef_wkt == wkt_wgs84:
                     if iFlag_verbose_in:
                         logger.info(f"  ✓ Already in WGS84 (EPSG:4326)")
                     aFilename_source_raster_out.append(sFilename_raster_in)
                     pExtent = pRaster.aExtent_wgs84
                     aExtent.append(pExtent)
+                elif has_polar_cells:
+                    # Mesh has cells at high latitude: do NOT convert raster to WGS84!
+                    # Convert to specialized polar projection instead of WGS84
+                    target_polar_epsg = 3995 if polar_hemisphere == "north" else 3031
+                    target_polar_srs = f"EPSG:{target_polar_epsg}"
+                    if iFlag_verbose_in:
+                        logger.info(
+                            f"  → High-latitude mesh detected: converting raster to polar projection ({target_polar_srs}) instead of WGS84"
+                        )
+                    try:
+                        pRaster_polar = pRaster.convert_to_polar(
+                            sPolar_crs=target_polar_srs
+                        )
+
+                        if pRaster_polar is None or not hasattr(
+                            pRaster_polar, "sFilename"
+                        ):
+                            logger.error(
+                                f"Conversion to polar projection failed: {sFilename_raster_in}"
+                            )
+                            return None
+
+                        if not os.path.exists(pRaster_polar.sFilename):
+                            logger.error(
+                                f"Converted polar file not found: {pRaster_polar.sFilename}"
+                            )
+                            return None
+
+                        if iFlag_verbose_in:
+                            logger.info(f"  ✓ Converted to: {pRaster_polar.sFilename}")
+                        aFilename_source_raster_out.append(pRaster_polar.sFilename)
+                        pExtent = (
+                            pRaster_polar.aExtent_wgs84
+                            if pRaster_polar.aExtent_wgs84
+                            else pRaster_polar.aExtent
+                        )
+                        aExtent.append(pExtent)
+
+                    except Exception as e:
+                        logger.error(
+                            f"Error during polar conversion: {sFilename_raster_in}: {e}"
+                        )
+                        logger.error(f"Traceback: {traceback.format_exc()}")
+                        return None
                 else:
-                    # Convert to WGS84
+                    # Convert to WGS84 for standard non-polar workflows
                     if iFlag_verbose_in:
                         logger.info(
                             f'  → Converting to WGS84 from {pRaster.pSpatialRef.GetName() if pRaster.pSpatialRef else "unknown CRS"}'
@@ -1209,6 +1303,8 @@ class URaster:
                 iFlag_verbose_in=iFlag_verbose_in,
                 sField_unique_id=self.sField_unique_id,
                 n_workers=self.n_workers,
+                iFlag_polar_in=self.iFlag_polar,
+                dLatitude_polar_threshold=self.dLatitude_polar_threshold,
             )
 
     def extract_raster_data(
@@ -1251,10 +1347,12 @@ class URaster:
             sFilename_source_mesh=sFilename_source_mesh,
             aFilename_source_raster=aFilename_source_raster,
             dArea_min=self.dArea_min,
-            iFlag_remap_method_in=self.iFlag_remap_method or 1,
+            iFlag_remap_method=self.iFlag_remap_method or 1,
             sField_unique_id=field_id,
             n_workers=workers,
             iFlag_verbose_in=iFlag_verbose_in,
+            iFlag_polar_in=self.iFlag_polar,
+            dLatitude_polar_threshold=self.dLatitude_polar_threshold,
         )
 
     def visualize_raster(self, sFilename_out=None, iFlag_verbose_in=False):

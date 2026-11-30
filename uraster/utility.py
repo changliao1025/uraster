@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from numpy.typing import NDArray
-from osgeo import gdal, ogr
+from osgeo import gdal, ogr, osr
 from pyearth.gis.gdal.gdal_vector_format_support import get_vector_driver_from_filename
 from pyearth.gis.geometry.calculate_polygon_area import calculate_polygon_area
 from pyearth.gis.geometry.extract_unique_vertices_and_connectivity import (
@@ -14,12 +14,198 @@ from pyearth.gis.geometry.extract_unique_vertices_and_connectivity import (
 from pyearth.gis.idl_handler import IdlHandler, IdlResult, IdlStrategy
 from pyearth.gis.location.get_geometry_coordinates import get_geometry_coordinates
 
+try:
+    from pyearth.gis.polar_handler import polygon_includes_pole
+except ImportError:
+    polygon_includes_pole = None
+
 from uraster.classes.sraster import SRaster
 
 gdal.UseExceptions()
 
 
 crs = "EPSG:4326"
+POLAR_NORTH_EPSG = 3995  # WGS 84 / Arctic Polar Stereographic
+POLAR_SOUTH_EPSG = 3031  # WGS 84 / Antarctic Polar Stereographic
+DEFAULT_POLAR_LATITUDE_THRESHOLD = 60.0  # Degrees
+
+
+def is_polar_spatial_reference(
+    srs: Union[osr.SpatialReference, str, None],
+) -> Tuple[bool, Optional[str]]:
+    """
+    Check if a spatial reference corresponds to a polar projection.
+
+    Args:
+        srs: Spatial reference as osr.SpatialReference, WKT string, or EPSG string.
+
+    Returns:
+        Tuple[bool, Optional[str]]: (is_polar, hemisphere) where hemisphere is
+            'north', 'south', or None.
+    """
+    if srs is None:
+        return False, None
+
+    sr = osr.SpatialReference()
+    sr.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    if isinstance(srs, str):
+        if not srs.strip():
+            return False, None
+        if srs.startswith("GEOGCS") or srs.startswith("PROJCS"):
+            try:
+                sr.ImportFromWkt(srs)
+            except Exception:
+                return False, None
+        else:
+            try:
+                sr.SetFromUserInput(srs)
+            except Exception:
+                return False, None
+    elif isinstance(srs, osr.SpatialReference):
+        sr = srs.Clone()
+        sr.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    else:
+        return False, None
+
+    if not sr.IsProjected():
+        return False, None
+
+    # Check known polar EPSG codes
+    code = sr.GetAuthorityCode(None) or sr.GetAttrValue("AUTHORITY", 1)
+    if code is not None:
+        code_str = str(code).strip()
+        if code_str in (
+            "3995",
+            "3413",
+            "3408",
+            "5938",
+            "3571",
+            "3572",
+            "3573",
+            "3574",
+            "3575",
+            "3576",
+        ):
+            return True, "north"
+        if code_str in ("3031", "3412", "3409", "3976"):
+            return True, "south"
+
+    # Check projection name and latitude parameters
+    proj_name = sr.GetAttrValue("PROJECTION") or ""
+    proj_lower = proj_name.lower()
+    if "polar_stereographic" in proj_lower or "stereographic" in proj_lower:
+        lat_origin = None
+        for param in (osr.SRS_PP_LATITUDE_OF_ORIGIN, osr.SRS_PP_STANDARD_PARALLEL_1):
+            try:
+                val = sr.GetProjParm(param)
+                if val is not None and abs(val) > 1e-6:
+                    lat_origin = val
+                    break
+            except Exception:
+                pass
+        if lat_origin is not None:
+            if lat_origin > 0:
+                return True, "north"
+            elif lat_origin < 0:
+                return True, "south"
+
+    return False, None
+
+
+def get_polar_spatial_reference(
+    hemisphere: str = "north",
+) -> osr.SpatialReference:
+    """
+    Get a standard polar spatial reference (EPSG:3995 for Arctic, EPSG:3031 for Antarctic).
+
+    Args:
+        hemisphere (str): 'north' for Arctic or 'south' for Antarctic.
+
+    Returns:
+        osr.SpatialReference: Polar stereographic spatial reference.
+    """
+    sr = osr.SpatialReference()
+    sr.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    if hemisphere.lower() == "south":
+        sr.ImportFromEPSG(POLAR_SOUTH_EPSG)
+    else:
+        sr.ImportFromEPSG(POLAR_NORTH_EPSG)
+    return sr
+
+
+def is_polar_cell(
+    polygon: ogr.Geometry,
+    srs_mesh: Optional[osr.SpatialReference] = None,
+    polar_lat_threshold: float = DEFAULT_POLAR_LATITUDE_THRESHOLD,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Determine if a polygon cell is in a polar region (Arctic or Antarctic) and requires polar projection.
+
+    Args:
+        polygon: ogr.Geometry polygon feature.
+        srs_mesh: Optional spatial reference of the mesh. Defaults to WGS84.
+        polar_lat_threshold: Latitude threshold in degrees (default 60.0).
+
+    Returns:
+        Tuple[bool, Optional[str]]: (is_polar, hemisphere) where hemisphere is
+            'north', 'south', or None.
+    """
+    if polygon is None:
+        return False, None
+
+    # Ensure we inspect latitude in geographic coordinates
+    is_geo = True
+    if srs_mesh is not None and hasattr(srs_mesh, "IsGeographic"):
+        is_geo = bool(srs_mesh.IsGeographic())
+
+    geom = polygon
+    if not is_geo and srs_mesh is not None:
+        try:
+            srs_wgs84 = osr.SpatialReference()
+            srs_wgs84.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            srs_wgs84.ImportFromEPSG(4326)
+            trans = osr.CoordinateTransformation(srs_mesh, srs_wgs84)
+            geom = polygon.Clone()
+            geom.Transform(trans)
+        except Exception:
+            geom = polygon
+
+    envelope = geom.GetEnvelope()  # (minX, maxX, minY, maxY)
+    min_lat, max_lat = envelope[2], envelope[3]
+
+    centroid = geom.Centroid()
+    centroid_lat = (
+        centroid.GetY() if centroid is not None else 0.5 * (min_lat + max_lat)
+    )
+
+    # Check for North Pole inclusion or high northern latitude
+    if centroid_lat >= polar_lat_threshold or max_lat >= 80.0:
+        return True, "north"
+
+    # Check for South Pole inclusion or high southern latitude
+    if centroid_lat <= -polar_lat_threshold or min_lat <= -80.0:
+        return True, "south"
+
+    # Check using polygon_includes_pole if available
+    if polygon_includes_pole is not None:
+        try:
+            ring = (
+                geom.GetGeometryRef(0)
+                if geom.GetGeometryName() in ("POLYGON", "wkbPolygon")
+                else None
+            )
+            if ring is not None and ring.GetPointCount() >= 3:
+                pts = np.array(ring.GetPoints())[:, :2]
+                if polygon_includes_pole(pts, pole="north"):
+                    return True, "north"
+                if polygon_includes_pole(pts, pole="south"):
+                    return True, "south"
+        except Exception:
+            pass
+
+    return False, None
+
+
 # Utility functions for common operations
 
 

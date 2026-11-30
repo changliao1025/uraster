@@ -363,6 +363,49 @@ class SRaster:
         pRaster_wgs84.read_metadata()
         return pRaster_wgs84
 
+    def convert_to_polar(self, sPolar_crs="EPSG:3995"):
+        """
+        Convert the raster to a polar coordinate system (default EPSG:3995 Arctic, or EPSG:3031 Antarctic).
+        Returns a new sraster instance for the reprojected file.
+        """
+        pSpatialRef_polar = osr.SpatialReference()
+        pSpatialRef_polar.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        if isinstance(sPolar_crs, int):
+            pSpatialRef_polar.ImportFromEPSG(sPolar_crs)
+        elif str(sPolar_crs).isdigit():
+            pSpatialRef_polar.ImportFromEPSG(int(sPolar_crs))
+        elif str(sPolar_crs).upper().startswith("EPSG:"):
+            pSpatialRef_polar.ImportFromEPSG(int(str(sPolar_crs).split(":")[1]))
+        else:
+            pSpatialRef_polar.SetFromUserInput(str(sPolar_crs))
+        wkt_polar = pSpatialRef_polar.ExportToWkt()
+
+        if self.pSpatialRef_wkt == wkt_polar:
+            print("Raster is already in target polar coordinate system.")
+            return self
+
+        base, ext = os.path.splitext(self.sFilename)
+        ext = ext.lstrip(".")
+        epsg_code = pSpatialRef_polar.GetAuthorityCode(None) or "polar"
+        sFilename_raster_polar = f"{base}_{epsg_code}.{ext}"
+
+        if os.path.isfile(sFilename_raster_polar):
+            os.remove(sFilename_raster_polar)
+
+        reproject_raster(
+            self.sFilename,
+            sFilename_raster_polar,
+            wkt_polar,
+            xRes=None,
+            yRes=None,
+            sResampleAlg="near",
+            iFlag_force_resolution_in=0,
+        )
+
+        pRaster_polar = SRaster(sFilename_in=sFilename_raster_polar)
+        pRaster_polar.read_metadata()
+        return pRaster_polar
+
     def resample(
         self,
         dResolution_x,
