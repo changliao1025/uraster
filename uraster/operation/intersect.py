@@ -305,8 +305,10 @@ def run_remap(
         pFeature_out = ogr.Feature(pLayer_defn_out)
         # set the id field
         pFeature_out.SetField(sField_unique_id, cellid)
-        # set the geometry as the target geometry
-        pFeature_out.SetGeometry(pTarget_geometry.Clone())
+        # set the geometry as the target geometry (flatten to 2D to match 2D output layer)
+        pGeom_out = pTarget_geometry.Clone()
+        pGeom_out.FlattenTo2D()
+        pFeature_out.SetGeometry(pGeom_out)
 
         # now we can calculate the weighted area for the target
 

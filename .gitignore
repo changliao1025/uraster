@@ -292,6 +292,7 @@ python_crash_*.txt
 **/retired/**
 *.geoparquet
 *.geojson
+*.fgb
 *.tiff
 *.tif
 *.nc

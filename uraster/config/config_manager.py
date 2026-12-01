@@ -46,8 +46,10 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "enabled": False,
         "source_mesh_image": "mesh.jpg",
         "target_mesh_image": "uraster.png",
-        "animation": "uraster.gif",
+        "animation": None,
         "focus_coordinates": None,
+        "window_size": [800, 600],
+        "image_scale": 1.0,
     },
 }
 

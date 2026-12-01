@@ -114,6 +114,217 @@ def _ensure_display_environment() -> None:
 
 _ensure_display_environment()
 
+# Thresholds (in degrees) for classifying an extent as global vs. local/regional
+_GLOBAL_LON_SPAN_THRESHOLD = 270.0
+_GLOBAL_LAT_SPAN_THRESHOLD = 110.0
+_DEFAULT_GLOBAL_ZOOM = 0.7
+_MAX_AUTO_ZOOM = 25.0
+
+
+def _is_global_extent(lon_span: float, lat_span: float) -> bool:
+    """Return True if the angular extent covers most of the globe."""
+    return (
+        lon_span >= _GLOBAL_LON_SPAN_THRESHOLD
+        and lat_span >= _GLOBAL_LAT_SPAN_THRESHOLD
+    )
+
+
+def _normalize_longitude(lon: float) -> float:
+    """Normalize longitude into [-180, 180] degrees."""
+    return ((lon + 180.0) % 360.0) - 180.0
+
+
+def _zoom_from_angular_radius(max_alpha_rad: float) -> float:
+    """Compute a camera zoom factor from the bounding spherical-cap angular radius."""
+    if not np.isfinite(max_alpha_rad) or max_alpha_rad <= 0.0:
+        return _DEFAULT_GLOBAL_ZOOM
+    clamped_alpha = min(float(max_alpha_rad), np.pi / 2.0)
+    proj_radius = float(np.sin(clamped_alpha))
+    if proj_radius <= 1e-4:
+        return _MAX_AUTO_ZOOM
+    # Leave ~25% margin around regional meshes so the vertical colorbar does not overlap
+    zoom = 0.72 * _DEFAULT_GLOBAL_ZOOM / proj_radius
+    return float(np.clip(zoom, _DEFAULT_GLOBAL_ZOOM, _MAX_AUTO_ZOOM))
+
+
+def _compute_raster_camera(
+    pUraster_instance: Any,
+) -> Optional[Tuple[float, float, float, bool]]:
+    """Compute (lon, lat, zoom, is_global) from self.aExtent_rasters ([xmin, xmax, ymin, ymax])."""
+    extent = getattr(pUraster_instance, "aExtent_rasters", None)
+    if extent is None or len(extent) < 4:
+        return None
+    try:
+        xmin, xmax, ymin, ymax = (
+            float(extent[0]),
+            float(extent[1]),
+            float(extent[2]),
+            float(extent[3]),
+        )
+    except (TypeError, ValueError):
+        return None
+    if not np.all(np.isfinite([xmin, xmax, ymin, ymax])):
+        return None
+
+    lon_span = abs(xmax - xmin)
+    lat_span = abs(ymax - ymin)
+    is_global = _is_global_extent(lon_span, lat_span)
+    if is_global:
+        return 0.0, 0.0, _DEFAULT_GLOBAL_ZOOM, True
+
+    focus_lon = _normalize_longitude((xmin + xmax) / 2.0)
+    focus_lat = float(np.clip((ymin + ymax) / 2.0, -90.0, 90.0))
+
+    # Compute exact spherical angular radius from center to raster boundary points
+    sample_lons = np.deg2rad(
+        np.array([xmin, xmax, xmax, xmin, focus_lon, focus_lon, xmin, xmax])
+    )
+    sample_lats = np.deg2rad(
+        np.clip(
+            np.array([ymin, ymin, ymax, ymax, ymin, ymax, focus_lat, focus_lat]),
+            -90.0,
+            90.0,
+        )
+    )
+    clon = np.deg2rad(focus_lon)
+    clat = np.deg2rad(focus_lat)
+    ux = np.cos(clat) * np.cos(clon)
+    uy = np.cos(clat) * np.sin(clon)
+    uz = np.sin(clat)
+
+    vx = np.cos(sample_lats) * np.cos(sample_lons)
+    vy = np.cos(sample_lats) * np.sin(sample_lons)
+    vz = np.sin(sample_lats)
+    dots = np.clip(vx * ux + vy * uy + vz * uz, -1.0, 1.0)
+    max_alpha = float(np.max(np.arccos(dots)))
+    zoom = _zoom_from_angular_radius(max_alpha)
+
+    return focus_lon, focus_lat, zoom, False
+
+
+def _compute_mesh_camera(
+    pUraster_instance: Any,
+) -> Optional[Tuple[float, float, float, bool]]:
+    """Compute (lon, lat, zoom, is_global) from mesh vertices using antimeridian-safe spherical math."""
+    lons = getattr(pUraster_instance, "aVertex_longititude", None)
+    lats = getattr(pUraster_instance, "aVertex_latitude", None)
+    if lons is None or lats is None:
+        return None
+
+    lons_arr = np.asarray(lons, dtype=np.float64)
+    lats_arr = np.asarray(lats, dtype=np.float64)
+    if lons_arr.size == 0 or lats_arr.size == 0 or lons_arr.size != lats_arr.size:
+        return None
+
+    valid_mask = np.isfinite(lons_arr) & np.isfinite(lats_arr)
+    if not np.any(valid_mask):
+        return None
+
+    lons_valid = lons_arr[valid_mask]
+    lats_valid = np.clip(lats_arr[valid_mask], -90.0, 90.0)
+
+    # Latitude span
+    lat_span = float(np.max(lats_valid) - np.min(lats_valid))
+
+    # Circular longitude span (handles antimeridian crossings)
+    lons_wrapped = np.sort(np.mod(lons_valid, 360.0))
+    if lons_wrapped.size == 1:
+        lon_span = 0.0
+    else:
+        gaps = np.diff(lons_wrapped)
+        wrap_gap = (360.0 - lons_wrapped[-1]) + lons_wrapped[0]
+        max_gap = float(max(np.max(gaps), wrap_gap))
+        lon_span = max(0.0, 360.0 - max_gap)
+
+    is_global = _is_global_extent(lon_span, lat_span)
+    if is_global:
+        return 0.0, 0.0, _DEFAULT_GLOBAL_ZOOM, True
+
+    # Spherical centroid (antimeridian- and pole-safe)
+    lon_rad = np.deg2rad(lons_valid)
+    lat_rad = np.deg2rad(lats_valid)
+    cos_lat = np.cos(lat_rad)
+    vx = cos_lat * np.cos(lon_rad)
+    vy = cos_lat * np.sin(lon_rad)
+    vz = np.sin(lat_rad)
+
+    mx = float(np.mean(vx))
+    my = float(np.mean(vy))
+    mz = float(np.mean(vz))
+
+    norm = float(np.sqrt(mx * mx + my * my + mz * mz))
+    if norm < 1e-6:
+        return 0.0, 0.0, _DEFAULT_GLOBAL_ZOOM, False
+
+    ux, uy, uz = mx / norm, my / norm, mz / norm
+    horiz = float(np.hypot(ux, uy))
+    focus_lat = float(np.rad2deg(np.arctan2(uz, horiz)))
+    focus_lon = float(np.rad2deg(np.arctan2(uy, ux))) if horiz >= 1e-6 else 0.0
+
+    # Bounding spherical-cap angular radius for zoom estimation
+    dots = np.clip(vx * ux + vy * uy + vz * uz, -1.0, 1.0)
+    max_alpha = float(np.max(np.arccos(dots)))
+    zoom = _zoom_from_angular_radius(max_alpha)
+
+    return focus_lon, focus_lat, zoom, False
+
+
+def _determine_default_camera(
+    pUraster_instance: Any,
+    vis_cfg: Dict[str, Any],
+    source: str = "auto",
+    is_animation: bool = False,
+) -> Tuple[float, float, float]:
+    """Determine default (longitude, latitude, zoom_factor) for the camera.
+
+    Priority:
+        1. Explicit ``focus_coordinates`` / ``zoom_factor`` in workflow visualization config.
+        2. Local (non-global) extent from raster and/or mesh depending on ``source``:
+           - ``"raster"``: raster extent only
+           - ``"mesh"``: mesh extent only (falls back to raster if mesh unavailable)
+           - ``"auto"``: local raster extent if available, else local mesh extent
+        3. Global defaults ``(0.0, 0.0, 0.7)`` when extent is global or unavailable.
+           For 360° rotating animations, zoom defaults to ``0.7`` unless set in config.
+    """
+    default_lon = 0.0
+    default_lat = 0.0
+    default_zoom = _DEFAULT_GLOBAL_ZOOM
+
+    if source == "raster":
+        candidates = [_compute_raster_camera(pUraster_instance)]
+    elif source == "mesh":
+        mesh_res = _compute_mesh_camera(pUraster_instance)
+        candidates = (
+            [mesh_res]
+            if mesh_res is not None
+            else [_compute_raster_camera(pUraster_instance)]
+        )
+    else:
+        candidates = [
+            _compute_raster_camera(pUraster_instance),
+            _compute_mesh_camera(pUraster_instance),
+        ]
+
+    for res in candidates:
+        if res is not None:
+            lon, lat, zoom, is_global = res
+            if not is_global:
+                default_lon = lon
+                default_lat = lat
+                if not is_animation:
+                    default_zoom = zoom
+                break
+
+    focus_coords = vis_cfg.get("focus_coordinates")
+    if focus_coords and len(focus_coords) >= 2:
+        default_lon, default_lat = float(focus_coords[0]), float(focus_coords[1])
+
+    cfg_zoom = vis_cfg.get("zoom_factor")
+    if cfg_zoom is not None:
+        default_zoom = float(cfg_zoom)
+
+    return default_lon, default_lat, default_zoom
+
 
 def _safe_map_single_frame(*args: Any, **kwargs: Any) -> Any:
     """Wrap map_single_frame to preserve interactive Trame sessions in Jupyter notebooks.
@@ -159,7 +370,7 @@ def visualize_raster(
     sFilename_out: Optional[str] = None,
     dLongitude_focus_in: Optional[float] = None,
     dLatitude_focus_in: Optional[float] = None,
-    dZoom_factor: float = 0.7,
+    dZoom_factor: Optional[float] = None,
     iFlag_show_coastlines: bool = True,
     iFlag_show_graticule: bool = True,
     sColormap: Optional[str] = None,
@@ -204,19 +415,16 @@ def visualize_raster(
         if hasattr(self, "aConfig")
         else {}
     )
-    focus_coords = vis_cfg.get("focus_coordinates")
-    default_lon = 0.0
-    default_lat = 0.0
-    if focus_coords and len(focus_coords) >= 2:
-        default_lon, default_lat = float(focus_coords[0]), float(focus_coords[1])
-    elif hasattr(self, "aExtent_rasters") and self.aExtent_rasters is not None:
-        default_lon = (self.aExtent_rasters[0] + self.aExtent_rasters[1]) / 2.0
-        default_lat = (self.aExtent_rasters[2] + self.aExtent_rasters[3]) / 2.0
+    default_lon, default_lat, default_zoom = _determine_default_camera(
+        self, vis_cfg, source="raster"
+    )
 
     if dLongitude_focus_in is None:
         dLongitude_focus_in = default_lon
     if dLatitude_focus_in is None:
         dLatitude_focus_in = default_lat
+    if dZoom_factor is None:
+        dZoom_factor = default_zoom
     if sColormap is None:
         sColormap = vis_cfg.get("colormap", "viridis")
     if sFilename_out is None and vis_cfg.get("raster_image"):
@@ -391,21 +599,16 @@ def visualize_source_mesh(self, sFilename_out: Optional[str] = None, **kwargs) -
     """
     # Set defaults for all optional parameters
     _ensure_display_environment()
-    default_lon = 0.0
-    default_lat = 0.0
 
-    # 1. Check if focus coordinates were provided in workflow config
+    # 1. Determine default camera focus & zoom (config -> local mesh extent -> global defaults)
     vis_cfg = (
         getattr(self, "aConfig", {}).get("_visualization", {})
         if hasattr(self, "aConfig")
         else {}
     )
-    focus_coords = vis_cfg.get("focus_coordinates")
-    if focus_coords and len(focus_coords) >= 2:
-        default_lon, default_lat = float(focus_coords[0]), float(focus_coords[1])
-    elif hasattr(self, "aExtent_rasters") and self.aExtent_rasters is not None:
-        default_lon = (self.aExtent_rasters[0] + self.aExtent_rasters[1]) / 2.0
-        default_lat = (self.aExtent_rasters[2] + self.aExtent_rasters[3]) / 2.0
+    default_lon, default_lat, default_zoom = _determine_default_camera(
+        self, vis_cfg, source="mesh"
+    )
 
     # 2. Check if output filename was specified in workflow config
     if sFilename_out is None and vis_cfg.get("source_mesh_image"):
@@ -422,18 +625,25 @@ def visualize_source_mesh(self, sFilename_out: Optional[str] = None, **kwargs) -
     if sFilename_out:
         os.makedirs(os.path.dirname(os.path.abspath(sFilename_out)), exist_ok=True)
 
+    mesh_cam = _compute_mesh_camera(self)
+    is_regional = mesh_cam is not None and not mesh_cam[3]
+    default_base_layer = vis_cfg.get(
+        "base_layer", "natural_earth_1" if is_regional else None
+    )
+
     defaults = {
         "dLongitude_focus_in": default_lon,
         "dLatitude_focus_in": default_lat,
         "dImage_scale_in": 1.0,
-        "dZoom_factor": 0.7,
+        "dZoom_factor": default_zoom,
         "window_size_in": (800, 600),
         "iFlag_show_coastlines": True,
         "iFlag_show_graticule": True,
+        "sBase_layer": default_base_layer,
         "sCoastline_color": "black",
         "dCoastline_width": 1.0,
-        "iFlag_wireframe_only": False,
-        "dEdge_width": 1.0,
+        "iFlag_wireframe_only": True,
+        "dEdge_width": None,
         "sEdge_color": "black",
         "iFlag_verbose_in": False,
     }
@@ -443,12 +653,19 @@ def visualize_source_mesh(self, sFilename_out: Optional[str] = None, **kwargs) -
 
     # Extract parameters
     dLongitude_focus_in = merged_params["dLongitude_focus_in"]
+    if dLongitude_focus_in is None:
+        dLongitude_focus_in = default_lon
     dLatitude_focus_in = merged_params["dLatitude_focus_in"]
+    if dLatitude_focus_in is None:
+        dLatitude_focus_in = default_lat
     dImage_scale_in = merged_params["dImage_scale_in"]
     dZoom_factor = merged_params["dZoom_factor"]
+    if dZoom_factor is None:
+        dZoom_factor = default_zoom
     window_size_in = merged_params["window_size_in"]
     iFlag_show_coastlines = merged_params["iFlag_show_coastlines"]
     iFlag_show_graticule = merged_params["iFlag_show_graticule"]
+    sBase_layer = merged_params["sBase_layer"]
     sCoastline_color = merged_params["sCoastline_color"]
     dCoastline_width = merged_params["dCoastline_width"]
     iFlag_wireframe_only = merged_params["iFlag_wireframe_only"]
@@ -469,6 +686,7 @@ def visualize_source_mesh(self, sFilename_out: Optional[str] = None, **kwargs) -
         zoom_factor=dZoom_factor,
         show_coastlines=iFlag_show_coastlines,
         show_graticule=iFlag_show_graticule,
+        base_layer=sBase_layer,
         coastline_color=sCoastline_color,
         coastline_width=dCoastline_width,
         verbose=iFlag_verbose_in,
@@ -540,11 +758,22 @@ def visualize_source_mesh(self, sFilename_out: Optional[str] = None, **kwargs) -
         iFlag_valid = int(np.count_nonzero(aValid_data_mask))
 
         if iFlag_valid == 0:
-            logger.warning(f'No valid cells to plot for variable "{sScalar}"')
+            logger.warning("No valid cells to plot for source mesh")
             return False
 
         aValid_cell_indices = np.where(aValid_data_mask)[0]
-        sUnit = ""
+        if dEdge_width is None:
+            n_cells = len(aValid_cell_indices)
+            if n_cells <= 500:
+                dEdge_width = 2.0
+            elif n_cells <= 3000:
+                dEdge_width = 1.5
+            elif n_cells <= 10000:
+                dEdge_width = 1.0
+            elif n_cells <= 50000:
+                dEdge_width = 0.5
+            else:
+                dEdge_width = 0.25
         if iFlag_wireframe_only:
             style = "wireframe"
             if config_static.verbose:
@@ -558,8 +787,11 @@ def visualize_source_mesh(self, sFilename_out: Optional[str] = None, **kwargs) -
             aValid_cell_indices,
             config_static,
             style=style,
-            sScalar=sScalar,
-            sUnit=sUnit,
+            sScalar=None,
+            color=sEdge_color,
+            show_edges=True,
+            edge_color=sEdge_color,
+            line_width=dEdge_width,
             sFilename_out=sFilename_out,
         )
 
@@ -637,24 +869,19 @@ def visualize_target_mesh(
     """
     # Set defaults for all optional parameters
     _ensure_display_environment()
-    default_lon = 0.0
-    default_lat = 0.0
 
-    # 1. Check if focus coordinates were provided in workflow config
+    # 1. Determine default camera focus & zoom (config -> local raster/mesh extent -> global defaults)
     vis_cfg = (
         getattr(self, "aConfig", {}).get("_visualization", {})
         if hasattr(self, "aConfig")
         else {}
     )
-    focus_coords = vis_cfg.get("focus_coordinates")
-    if focus_coords and len(focus_coords) >= 2:
-        default_lon, default_lat = float(focus_coords[0]), float(focus_coords[1])
-    elif hasattr(self, "aExtent_rasters") and self.aExtent_rasters is not None:
-        default_lon = (self.aExtent_rasters[0] + self.aExtent_rasters[1]) / 2.0
-        default_lat = (self.aExtent_rasters[2] + self.aExtent_rasters[3]) / 2.0
+    is_anim = kwargs.get("iFlag_create_animation", False)
+    default_lon, default_lat, default_zoom = _determine_default_camera(
+        self, vis_cfg, source="mesh", is_animation=bool(is_anim)
+    )
 
     # 2. Check if output filename or colormap was specified in workflow config
-    is_anim = kwargs.get("iFlag_create_animation", False)
     if sFilename_out is None:
         out_ws = (
             getattr(self, "aConfig", {})
@@ -684,14 +911,21 @@ def visualize_target_mesh(
     ):
         default_format = "gif"
 
+    mesh_cam = _compute_mesh_camera(self)
+    is_regional = mesh_cam is not None and not mesh_cam[3]
+    default_base_layer = vis_cfg.get(
+        "base_layer", "natural_earth_1" if is_regional else None
+    )
+
     defaults = {
         "dLongitude_focus_in": default_lon,
         "dLatitude_focus_in": default_lat,
         "dImage_scale_in": 1.0,
-        "dZoom_factor": 0.7,
+        "dZoom_factor": default_zoom,
         "window_size_in": (800, 600),
         "iFlag_show_coastlines": True,
         "iFlag_show_graticule": True,
+        "sBase_layer": default_base_layer,
         "sColormap": default_colormap,
         "sCoastline_color": "black",
         "dCoastline_width": 1.0,
@@ -711,19 +945,26 @@ def visualize_target_mesh(
 
     # Extract parameters
     dLongitude_focus_in = merged_params["dLongitude_focus_in"]
+    if dLongitude_focus_in is None:
+        dLongitude_focus_in = default_lon
     dLatitude_focus_in = merged_params["dLatitude_focus_in"]
+    if dLatitude_focus_in is None:
+        dLatitude_focus_in = default_lat
     dImage_scale_in = merged_params["dImage_scale_in"]
     dZoom_factor = merged_params["dZoom_factor"]
+    if dZoom_factor is None:
+        dZoom_factor = default_zoom
     window_size_in = merged_params["window_size_in"]
     iFlag_show_coastlines = merged_params["iFlag_show_coastlines"]
     iFlag_show_graticule = merged_params["iFlag_show_graticule"]
-    sColormap = merged_params["sColormap"]
+    sBase_layer = merged_params["sBase_layer"]
+    sColormap = merged_params["sColormap"] or default_colormap
     sCoastline_color = merged_params["sCoastline_color"]
     dCoastline_width = merged_params["dCoastline_width"]
     iFlag_create_animation = merged_params["iFlag_create_animation"]
     iAnimation_frames = merged_params["iAnimation_frames"]
     dAnimation_speed = merged_params["dAnimation_speed"]
-    sAnimation_format = merged_params["sAnimation_format"]
+    sAnimation_format = merged_params["sAnimation_format"] or default_format
     iFlag_verbose_in = merged_params["iFlag_verbose_in"]
 
     show_edges = merged_params["show_edges"]
@@ -770,6 +1011,7 @@ def visualize_target_mesh(
         zoom_factor=dZoom_factor,
         show_coastlines=iFlag_show_coastlines,
         show_graticule=iFlag_show_graticule,
+        base_layer=sBase_layer,
         colormap=sColormap,
         coastline_color=sCoastline_color,
         coastline_width=dCoastline_width,
@@ -794,9 +1036,14 @@ def visualize_target_mesh(
         if config_static.verbose:
             logger.info(f"Loading target mesh data from: {self.sFilename_target_mesh}")
 
-        # Extract data from target mesh
+        # Extract data from target mesh (aligned by cell ID when available to
+        # handle formats like FlatGeobuf that reorder features spatially)
         pData_result = _extract_target_mesh_data(
-            self.sFilename_target_mesh, sVariable, config_static.verbose
+            self.sFilename_target_mesh,
+            sVariable,
+            config_static.verbose,
+            sField_unique_id=getattr(self, "sField_unique_id", None),
+            aCellID=getattr(self, "aCellID", None),
         )
         if pData_result is None:
             return False
@@ -855,8 +1102,10 @@ def visualize_target_mesh(
                     title=sScalar,
                     title_font_size=scaled_font_size,
                     label_font_size=scaled_font_size,
-                    position_x=0.8,
+                    position_x=0.88,
                     position_y=0.25,
+                    width=0.035,
+                    height=0.5,
                     orientation="vertical",
                     discrete_labels=aDict_discrete_labels_in,
                     value_colors=aDict_value_color_in,
@@ -866,8 +1115,10 @@ def visualize_target_mesh(
                     title=sScalar,
                     title_font_size=scaled_font_size,
                     label_font_size=scaled_font_size,
-                    position_x=0.8,
+                    position_x=0.88,
                     position_y=0.25,
+                    width=0.035,
+                    height=0.5,
                     orientation="vertical",
                     n_labels=5,
                 )
@@ -934,7 +1185,11 @@ def _validate_mesh_data(pUraster_instance) -> bool:
 
 
 def _extract_target_mesh_data(
-    sFilename: str, sVariable: str, iFlag_verbose_in: bool = False
+    sFilename: str,
+    sVariable: str,
+    iFlag_verbose_in: bool = False,
+    sField_unique_id: Optional[str] = None,
+    aCellID: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[np.ndarray, int]]:
     """
     Extract variable data from target mesh file.
@@ -943,6 +1198,8 @@ def _extract_target_mesh_data(
         sFilename: Path to target mesh file
         sVariable: Variable name to extract
         iFlag_verbose_in: Enable verbose logging
+        sField_unique_id: Optional unique cell ID field name for aligning data with aCellID
+        aCellID: Optional array of cell IDs matching mesh connectivity order
 
     Returns:
         Tuple of (data_array, feature_count) or None if failed
@@ -990,7 +1247,53 @@ def _extract_target_mesh_data(
         if iFlag_verbose_in:
             logger.info(f"Extracting variable: {sVariable}")
 
-        # Extract variable data from features, handling multipolygons correctly
+        # Prefer aligning by unique cell ID when available. Formats such as
+        # FlatGeobuf (.fgb) spatially sort features on write (Hilbert R-tree),
+        # so sequential reading does not match source mesh connectivity order.
+        id_field_match = None
+        if sField_unique_id is not None and aCellID is not None and len(aCellID) > 0:
+            for fname in aField_names:
+                if fname.lower() == sField_unique_id.lower():
+                    id_field_match = fname
+                    break
+
+        if id_field_match is not None and aCellID is not None:
+            is_int_ids = np.issubdtype(np.asarray(aCellID).dtype, np.integer)
+            cellid_to_value: Dict[Any, float] = {}
+            pLayer.ResetReading()
+            pFeature = pLayer.GetNextFeature()
+            iFeature_count = 0
+            while pFeature is not None:
+                try:
+                    raw_id = pFeature.GetField(id_field_match)
+                    dField_value = pFeature.GetField(sVariable)
+                    val = float(dField_value) if dField_value is not None else np.nan
+                    if raw_id is not None:
+                        key = int(raw_id) if is_int_ids else str(raw_id)
+                        cellid_to_value[key] = val
+                except Exception as e:
+                    logger.warning(
+                        f"Error reading field {sVariable} from feature {iFeature_count}: {e}"
+                    )
+                iFeature_count += 1
+                pFeature = pLayer.GetNextFeature()
+
+            pDataset = None
+
+            if not cellid_to_value:
+                logger.error("No data extracted from target mesh")
+                return None
+
+            aData = np.array(
+                [
+                    cellid_to_value.get(int(cid) if is_int_ids else str(cid), np.nan)
+                    for cid in aCellID
+                ],
+                dtype=np.float64,
+            )
+            return aData, nFeatures
+
+        # Fallback: extract variable data sequentially from features, handling multipolygons correctly
         aData_list = []
         pLayer.ResetReading()
         pFeature = pLayer.GetNextFeature()

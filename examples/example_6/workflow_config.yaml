@@ -43,3 +43,5 @@ visualization:
   target_mesh_image: "uraster.png"
   animation: "uraster.mp4"
   focus_coordinates: null
+  window_size: [1600, 1200]
+  image_scale: 2.0

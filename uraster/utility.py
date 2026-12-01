@@ -186,22 +186,55 @@ def is_polar_cell(
     if centroid_lat <= -polar_lat_threshold or min_lat <= -80.0:
         return True, "south"
 
-    # Check using polygon_includes_pole if available
+    # Delegate pole-enclosure detection to is_polar_cap_polygon
+    return is_polar_cap_polygon(geom)
+
+
+def is_polar_cap_polygon(
+    geom_or_coords: Union[ogr.Geometry, np.ndarray, None],
+    polar_cap_lat_threshold: float = 88.0,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Detect whether a polygon encloses the North or South Pole (polar cap cell).
+
+    Uses ``pyearth.gis.polar_handler.polygon_includes_pole`` when available, with a
+    fallback check for polygons whose vertices all lie beyond ``polar_cap_lat_threshold``.
+
+    Returns:
+        Tuple[bool, Optional[str]]: ``(True, "north"|"south")`` if the polygon is a
+        polar cap, otherwise ``(False, None)``.
+    """
+    if geom_or_coords is None:
+        return False, None
+
+    coords = None
+    if isinstance(geom_or_coords, ogr.Geometry):
+        if geom_or_coords.GetGeometryName() not in ("POLYGON", "wkbPolygon"):
+            return False, None
+        ring = geom_or_coords.GetGeometryRef(0)
+        if ring is None or ring.GetPointCount() < 3:
+            return False, None
+        coords = np.asarray(ring.GetPoints(), dtype=float)[:, :2]
+    else:
+        arr = np.asarray(geom_or_coords, dtype=float)
+        if arr.ndim == 2 and arr.shape[1] >= 2 and len(arr) >= 3:
+            coords = arr[:, :2]
+
+    if coords is None or len(coords) < 3:
+        return False, None
+
+    lats = coords[:, 1]
     if polygon_includes_pole is not None:
         try:
-            ring = (
-                geom.GetGeometryRef(0)
-                if geom.GetGeometryName() in ("POLYGON", "wkbPolygon")
-                else None
-            )
-            if ring is not None and ring.GetPointCount() >= 3:
-                pts = np.array(ring.GetPoints())[:, :2]
-                if polygon_includes_pole(pts, pole="north"):
-                    return True, "north"
-                if polygon_includes_pole(pts, pole="south"):
-                    return True, "south"
+            if polygon_includes_pole(coords, pole="north"):
+                return True, "north"
+            if polygon_includes_pole(coords, pole="south"):
+                return True, "south"
         except Exception:
             pass
+
+    if np.min(np.abs(lats)) > polar_cap_lat_threshold:
+        return True, ("north" if float(np.mean(lats)) >= 0.0 else "south")
 
     return False, None
 
@@ -447,6 +480,16 @@ def _validate_polygon_geometry(
             logger.warning(f"  Longitude range: {lons.min():.3f} to {lons.max():.3f}")
             logger.warning(f"  Latitude range: {lats.min():.3f} to {lats.max():.3f}")
             return False
+
+        # Polar cap polygons wrap 360° around the pole; they are valid on the sphere
+        # and are handled directly in polar stereographic projection during extraction.
+        is_cap, _ = is_polar_cap_polygon(aCoord)
+        if is_cap:
+            if iFlag_verbose_in:
+                logger.info(
+                    f"Feature {feature_id}: Polar cap polygon preserved for polar projection"
+                )
+            return True
 
         # Check for International Date Line crossing (this is allowed but logged)
         handler = IdlHandler(IdlStrategy.CHECK_ONLY)
@@ -695,7 +738,9 @@ def get_polygon_list(
                         # Regular polygon (no IDL crossing)
                         try:
                             dArea = calculate_polygon_area(aCoord[:, 0], aCoord[:, 1])
-                            wkt = pPolygon.ExportToWkt()
+                            pPolygon_2d = pPolygon.Clone()
+                            pPolygon_2d.FlattenTo2D()
+                            wkt = pPolygon_2d.ExportToWkt()
                             aPolygon.append((current_cellid, wkt))
                             aArea.append(dArea)
                             processed_count += 1
@@ -731,7 +776,9 @@ def get_polygon_list(
                                     )
                                 continue
 
-                        wkt = pPolygon.ExportToWkt()
+                        pPolygon_2d = pPolygon.Clone()
+                        pPolygon_2d.FlattenTo2D()
+                        wkt = pPolygon_2d.ExportToWkt()
                         aPolygon.append((current_cellid, wkt))
                         aArea.append(dArea)
                         processed_count += 1
@@ -1485,20 +1532,27 @@ def fix_mesh_longitude_range_and_idl_crossing(
 
                     geometry_type = geometry.GetGeometryName()
 
-                    # check whether geometry contains poles
+                    # Detect polar cap polygons (enclosing North or South Pole).
+                    # Keep them intact without IDL splitting so they remain valid on the
+                    # sphere for visualization and are projected on the fly to Polar
+                    # Stereographic during raster extraction.
                     aCoord_origin = get_geometry_coordinates(geometry)
-                    if np.min(np.abs(aCoord_origin[:, 1])) > 88.0:
-                        continue
+                    is_cap, _ = is_polar_cap_polygon(aCoord_origin)
                     # Fix longitude coordinates using GDAL
                     fixed_geometry = fix_longitude_range_gdal(geometry)
                     # Ensure the geometry is 2D
                     if fixed_geometry is not None:
                         fixed_geometry.FlattenTo2D()
-                    # Handle IDL crossing for polygon geometries if requested
-                    if handle_idl_crossing and geometry_type in [
-                        "POLYGON",
-                        "MULTIPOLYGON",
-                    ]:
+                    # Handle IDL crossing for non-polar-cap polygon geometries if requested
+                    if (
+                        handle_idl_crossing
+                        and not is_cap
+                        and geometry_type
+                        in [
+                            "POLYGON",
+                            "MULTIPOLYGON",
+                        ]
+                    ):
                         # Check for IDL crossing after longitude normalization
                         aCoord = get_geometry_coordinates(fixed_geometry)
                         handler = IdlHandler(IdlStrategy.CHECK_ONLY)
@@ -1519,12 +1573,6 @@ def fix_mesh_longitude_range_and_idl_crossing(
                             # Detect crossing
                             result = handler.detect(aCoord)
                             eastern_polygon, western_polygon = result.sub_polygons
-
-                            # [eastern_polygon, western_polygon] = (
-                            #    split_international_date_line_polygon_coordinates(
-                            #        aCoord
-                            #    )
-                            # )
 
                             # Create a multipolygon geometry (force 2D)
                             pGeometry_multi = ogr.Geometry(ogr.wkbMultiPolygon)
@@ -1877,7 +1925,6 @@ def download_example_data(
     >>> # Extract to a specific location
     >>> example_dir = download_example_data(1, extract_dir='./data')
     """
-    pooch = _get_pooch()
     fetcher = _get_data_fetcher()
 
     # Check if this is a multi-part example
@@ -1892,49 +1939,58 @@ def download_example_data(
     print(f"Source: {BASE_URL}{filename}")
 
     try:
-        # Fetch and extract the zip file
+        # Fetch the zip file via Pooch (handles caching and checksum verification)
         try:
-            extracted_files = fetcher.fetch(
-                filename,
-                progressbar=_has_tqdm(),
-                processor=pooch.Unzip(extract_dir=extract_dir),
-            )
+            zip_path = fetcher.fetch(filename, progressbar=_has_tqdm())
         except ValueError as e:
             if "tqdm" in str(e):
-                extracted_files = fetcher.fetch(
-                    filename,
-                    progressbar=False,
-                    processor=pooch.Unzip(extract_dir=extract_dir),
-                )
+                zip_path = fetcher.fetch(filename, progressbar=False)
             else:
                 raise
 
-        # The processor returns a list of extracted files
-        if extracted_files:
-            # Get the common directory (should be example_X/)
-            example_dir = os.path.dirname(extracted_files[0])
+        base_dir = str(fetcher.path) if extract_dir is None else extract_dir
+        example_dir = os.path.join(base_dir, f"example_{example_number}")
+        prefix = f"example_{example_number}/"
 
-            # Organize files into input directory if not already organized
-            input_dir = os.path.join(example_dir, "input")
-            if not os.path.exists(input_dir):
-                import shutil
+        os.makedirs(base_dir, exist_ok=True)
+        extracted_files = []
+        with zipfile.ZipFile(zip_path, "r") as zip_ref:
+            members = [
+                m
+                for m in zip_ref.namelist()
+                if m and not m.startswith("__MACOSX/") and not m.endswith("/")
+            ]
+            if not members:
+                raise ValueError(f"No files extracted from {filename}")
 
-                os.makedirs(input_dir, exist_ok=True)
-                # Move all extracted files to input directory
-                for file_path in extracted_files:
-                    if os.path.isfile(file_path):
-                        filename_only = os.path.basename(file_path)
-                        dest_path = os.path.join(input_dir, filename_only)
-                        if not os.path.exists(dest_path):
-                            shutil.move(file_path, dest_path)
-                print(f"  Organized files into input directory")
+            has_example_prefix = all(m.startswith(prefix) for m in members)
+            extract_target = base_dir if has_example_prefix else example_dir
+            os.makedirs(extract_target, exist_ok=True)
 
-            print(f"✓ Downloaded and extracted: {filename}")
-            print(f"  Location: {example_dir}")
-            print(f"  Files extracted: {len(extracted_files)}")
-            return example_dir
-        else:
-            raise ValueError(f"No files extracted from {filename}")
+            for member in members:
+                dest_path = os.path.join(extract_target, member)
+                if not os.path.exists(dest_path):
+                    zip_ref.extract(member, extract_target)
+                extracted_files.append(dest_path)
+
+        # Organize loose files into input directory if not already organized
+        input_dir = os.path.join(example_dir, "input")
+        if not os.path.exists(input_dir):
+            import shutil
+
+            os.makedirs(input_dir, exist_ok=True)
+            for item in os.listdir(example_dir):
+                item_path = os.path.join(example_dir, item)
+                if os.path.isfile(item_path) and item != "input":
+                    dest_path = os.path.join(input_dir, item)
+                    if not os.path.exists(dest_path):
+                        shutil.move(item_path, dest_path)
+            print("  Organized files into input directory")
+
+        print(f"✓ Downloaded and extracted: {filename}")
+        print(f"  Location: {example_dir}")
+        print(f"  Files extracted: {len(extracted_files)}")
+        return example_dir
 
     except Exception as e:
         print(f"✗ Error downloading {filename}: {e}")

@@ -650,8 +650,8 @@ class URaster:
         # get overall extent
         if len(aExtent) > 0:
             xmin = min([extent[0] for extent in aExtent])
-            xmax = max([extent[1] for extent in aExtent])
-            ymin = min([extent[2] for extent in aExtent])
+            xmax = max([extent[2] for extent in aExtent])
+            ymin = min([extent[1] for extent in aExtent])
             ymax = max([extent[3] for extent in aExtent])
             self.aExtent_rasters = [xmin, xmax, ymin, ymax]
             if iFlag_verbose_in:
@@ -1055,7 +1055,7 @@ class URaster:
             pDataset_source = None
             pDataset_target = None
 
-            logger.info(f"Added field '{sField_name}' to {feature_id} features")
+            logger.info(f"Added field '{sField_name}' to {feature_id - 1} features")
             return True
 
         except Exception as e:
@@ -1414,13 +1414,27 @@ class URaster:
         """
         from uraster.classes import _visual
 
-        # Set defaults for all parameters
+        vis_cfg = (
+            self.aConfig.get("_visualization", {})
+            if isinstance(self.aConfig, dict)
+            else {}
+        )
+        raw_win = vis_cfg.get("window_size")
+        default_window_size = (
+            (int(raw_win[0]), int(raw_win[1]))
+            if isinstance(raw_win, (list, tuple)) and len(raw_win) == 2
+            else (800, 600)
+        )
+        default_image_scale = (
+            float(vis_cfg["image_scale"])
+            if vis_cfg.get("image_scale") is not None
+            else 1.0
+        )
+
+        # Set defaults for all parameters (focus and zoom default dynamically in _visual)
         defaults = {
-            "dLongitude_focus_in": 0.0,
-            "dLatitude_focus_in": 0.0,
-            "dImage_scale_in": 1.0,
-            "dZoom_factor": 0.7,
-            "window_size_in": (800, 600),
+            "dImage_scale_in": default_image_scale,
+            "window_size_in": default_window_size,
             "iFlag_show_coastlines": True,
             "iFlag_show_graticule": True,
             "iFlag_wireframe_only": True,
@@ -1497,20 +1511,32 @@ class URaster:
         """
         from uraster.classes import _visual
 
-        # Set defaults for all parameters
+        vis_cfg = (
+            self.aConfig.get("_visualization", {})
+            if isinstance(self.aConfig, dict)
+            else {}
+        )
+        raw_win = vis_cfg.get("window_size")
+        default_window_size = (
+            (int(raw_win[0]), int(raw_win[1]))
+            if isinstance(raw_win, (list, tuple)) and len(raw_win) == 2
+            else (800, 600)
+        )
+        default_image_scale = (
+            float(vis_cfg["image_scale"])
+            if vis_cfg.get("image_scale") is not None
+            else 1.0
+        )
+
+        # Set defaults for all parameters (focus, zoom, colormap, and format default dynamically in _visual)
         defaults = {
-            "dLongitude_focus_in": 0.0,
-            "dLatitude_focus_in": 0.0,
-            "dImage_scale_in": 1.0,
-            "dZoom_factor": 0.7,
-            "window_size_in": (800, 600),
+            "dImage_scale_in": default_image_scale,
+            "window_size_in": default_window_size,
             "iFlag_show_coastlines": True,
             "iFlag_show_graticule": False,
-            "sColormap": "viridis",
             "iFlag_create_animation": False,
             "iAnimation_frames": 360,
             "dAnimation_speed": 1.0,
-            "sAnimation_format": "mp4",
             "iFlag_verbose_in": False,
             "show_edges": False,
             "edge_color": "black",

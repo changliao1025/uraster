@@ -37,5 +37,6 @@ visualization:
   colormap: "terrain"                # Colormap for target mesh visualization
   source_mesh_image: "mesh.jpg"      # Input mesh visualization image
   target_mesh_image: "uraster.png"   # Remapped mesh visualization image
-  animation: "uraster.mp4"           # 3D globe rotation animation
   focus_coordinates: null            # Optional [lon, lat] focus center
+  window_size: [1600, 1200]          # Plot window size [width, height] in pixels
+  image_scale: 2.0                   # Screenshot resolution scale multiplier

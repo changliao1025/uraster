@@ -28,7 +28,7 @@ def main():
 
     # 7. Create optional 3D animation if configured
     if config.get("visualization", {}).get("animation"):
-        pRaster.visualize_target_mesh(iFlag_create_animation=True)
+        pRaster.visualize_target_mesh(iFlag_create_animation=False)
 
     # 8. Clean up temporary files
     pRaster.cleanup()

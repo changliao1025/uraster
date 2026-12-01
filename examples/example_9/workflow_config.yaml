@@ -33,5 +33,5 @@ visualization:
   colormap: "terrain"
   source_mesh_image: "mesh.jpg"
   target_mesh_image: "uraster.jpg"
-  animation: "uraster.gif"
-  focus_coordinates: null
+  window_size: [1600, 1200]
+  image_scale: 2.0

@@ -48,6 +48,7 @@ from uraster.utility import (
     get_polygon_list,
     get_safe_max_workers,
     get_unique_values_from_rasters,
+    is_polar_cap_polygon,
     is_polar_cell,
     setup_logger,
 )
@@ -228,6 +229,63 @@ def _determine_optimal_resampling(
         return "near", 1
 
 
+def _extract_valid_polygons(geom: ogr.Geometry) -> List[ogr.Geometry]:
+    """Flatten geometry to 2D, repair if invalid, and return non-empty valid POLYGON parts."""
+    if geom is None:
+        return []
+
+    g = geom.Clone()
+    g.FlattenTo2D()
+    if not g.IsValid():
+        repaired = None
+        if hasattr(g, "MakeValid"):
+            try:
+                repaired = g.MakeValid()
+            except Exception:
+                repaired = None
+        if repaired is None or not repaired.IsValid():
+            try:
+                repaired = g.Buffer(0)
+            except Exception:
+                repaired = None
+        if repaired is not None:
+            repaired.FlattenTo2D()
+            g = repaired
+
+    if g is None or g.IsEmpty():
+        return []
+
+    polygons: List[ogr.Geometry] = []
+    gname = g.GetGeometryName()
+    if gname == "POLYGON":
+        if g.IsValid() and not g.IsEmpty() and g.GetArea() > 0:
+            polygons.append(g)
+    elif gname in ("MULTIPOLYGON", "GEOMETRYCOLLECTION"):
+        for idx in range(g.GetGeometryCount()):
+            sub = g.GetGeometryRef(idx)
+            if sub is None or sub.IsEmpty():
+                continue
+            sub_clone = sub.Clone()
+            sub_clone.FlattenTo2D()
+            if sub_clone.GetGeometryName() == "POLYGON":
+                if not sub_clone.IsValid():
+                    try:
+                        sub_clone = sub_clone.Buffer(0)
+                    except Exception:
+                        continue
+                if (
+                    sub_clone is not None
+                    and sub_clone.GetGeometryName() == "POLYGON"
+                    and sub_clone.IsValid()
+                    and not sub_clone.IsEmpty()
+                    and sub_clone.GetArea() > 0
+                ):
+                    polygons.append(sub_clone)
+            elif sub_clone.GetGeometryName() == "MULTIPOLYGON":
+                polygons.extend(_extract_valid_polygons(sub_clone))
+    return polygons
+
+
 def _clip_single_polygon(
     iFeature_idx: int,
     iCellid: Union[int, str],
@@ -274,7 +332,12 @@ def _clip_single_polygon(
                 f"Failed to create geometry from WKT for feature {iCellid}",
             )
 
-        if not polygon.IsValid():
+        # Polar cap polygons wrap 360° around the pole and must be projected into
+        # Polar Stereographic BEFORE planar validity checks/Buffer(0), otherwise
+        # planar WGS84 Buffer(0) collapses the cap ring.
+        is_cap, cap_hemisphere = is_polar_cap_polygon(polygon)
+
+        if not is_cap and not polygon.IsValid():
             logger.warning(f"Invalid geometry for feature {iCellid}, attempting to fix")
             polygon = polygon.Buffer(0)
             if not polygon or not polygon.IsValid():
@@ -301,18 +364,24 @@ def _clip_single_polygon(
         )
 
         # Check if cell is in polar region (Arctic or Antarctic)
-        is_polar, polar_hemisphere = is_polar_cell(
-            polygon, srs_mesh=srs_mesh, polar_lat_threshold=polar_threshold
-        )
+        polar_hemisphere: Optional[str]
+        if is_cap and cap_hemisphere in ("north", "south"):
+            is_polar, polar_hemisphere = True, cap_hemisphere
+        else:
+            is_polar, polar_hemisphere = is_polar_cell(
+                polygon, srs_mesh=srs_mesh, polar_lat_threshold=polar_threshold
+            )
 
         gdal_warp_options = gdal_warp_options_base.copy()
         # Remove custom helper keys not recognized by GDAL Warp
         gdal_warp_options.pop("dLatitude_polar_threshold", None)
         dRaster_res_m = gdal_warp_options.pop("dRaster_resolution_meter", None)
         gdal_warp_options.pop("is_raster_geographic", None)
+        base_warp_options = gdal_warp_options.copy()
 
         srs_cutline = srs_mesh
         polygon_to_clip = polygon
+        used_polar = False
 
         # On-the-fly projection switching for polar cells
         if is_polar and polar_hemisphere in ("north", "south"):
@@ -322,18 +391,14 @@ def _clip_single_polygon(
                 polygon_polar = polygon.Clone()
                 status = polygon_polar.Transform(coord_trans)
                 if status == 0:
-                    if not polygon_polar.IsValid():
-                        polygon_polar = polygon_polar.Buffer(0)
-                    if (
-                        polygon_polar is not None
-                        and polygon_polar.IsValid()
-                        and not polygon_polar.IsEmpty()
-                    ):
+                    valid_polar_parts = _extract_valid_polygons(polygon_polar)
+                    if valid_polar_parts:
                         polygon_to_clip = polygon_polar
                         srs_cutline = srs_polar
                         wkt_polar = srs_polar.ExportToWkt()
                         gdal_warp_options["dstSRS"] = wkt_polar
                         gdal_warp_options["cutlineSRS"] = wkt_polar
+                        used_polar = True
 
                         # Convert resolution to meters for polar stereographic projection
                         if dRaster_res_m is not None and dRaster_res_m > 0:
@@ -370,40 +435,69 @@ def _clip_single_polygon(
                 )
                 srs_cutline = srs_mesh
                 polygon_to_clip = polygon
+                used_polar = False
 
-        pPolygonWKT_file = f"/vsimem/polygon_wkt_{iCellid}_{iFeature_idx}.shp"
-        pDataset_clip = pDriver_shp.CreateDataSource(pPolygonWKT_file)
-        if pDataset_clip is None:
-            return (
-                iFeature_idx,
-                iCellid,
-                False,
-                f"Failed to create temporary dataset for feature {iCellid}",
-            )
+        def _warp_with_cutline(geom_cutline, srs_target, warp_opts, suffix=""):
+            cutline_path = f"/vsimem/polygon_wkt_{iCellid}_{iFeature_idx}{suffix}.shp"
+            valid_polys = _extract_valid_polygons(geom_cutline)
+            if not valid_polys:
+                raise RuntimeError("No valid polygon geometry available for cutline")
 
-        pLayer_clip = pDataset_clip.CreateLayer(
-            "polygon", geom_type=ogr.wkbPolygon, srs=srs_cutline
-        )
-        if pLayer_clip is None:
-            return (
-                iFeature_idx,
-                iCellid,
-                False,
-                f"Failed to create layer for feature {iCellid}",
-            )
+            ds_clip = pDriver_shp.CreateDataSource(cutline_path)
+            if ds_clip is None:
+                raise RuntimeError(
+                    f"Failed to create temporary dataset for feature {iCellid}"
+                )
+            try:
+                lyr_clip = ds_clip.CreateLayer(
+                    "polygon", geom_type=ogr.wkbPolygon, srs=srs_target
+                )
+                if lyr_clip is None:
+                    raise RuntimeError(f"Failed to create layer for feature {iCellid}")
+                for poly_part in valid_polys:
+                    feat_clip = ogr.Feature(lyr_clip.GetLayerDefn())
+                    feat_clip.SetGeometry(poly_part)
+                    lyr_clip.CreateFeature(feat_clip)
+                    feat_clip = None
+                ds_clip.FlushCache()
+            finally:
+                lyr_clip = None
+                ds_clip = None
 
-        pFeature_clip = ogr.Feature(pLayer_clip.GetLayerDefn())
-        pFeature_clip.SetGeometry(polygon_to_clip)
-        pLayer_clip.CreateFeature(pFeature_clip)
-        pDataset_clip.FlushCache()
-
-        gdal_warp_options["cutlineDSName"] = pPolygonWKT_file
+            opts_run = warp_opts.copy()
+            opts_run["cutlineDSName"] = cutline_path
+            try:
+                pWrapOption = gdal.WarpOptions(**opts_run)
+                gdal.PushErrorHandler(custom_error_handler)
+                try:
+                    ds_warp = gdal.Warp(
+                        "", aFilename_source_raster, options=pWrapOption
+                    )
+                finally:
+                    gdal.PopErrorHandler()
+                return ds_warp
+            finally:
+                for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+                    try:
+                        gdal.Unlink(cutline_path[:-4] + ext)
+                    except Exception:
+                        pass
 
         warp_start_time = time.time()
-        pWrapOption = gdal.WarpOptions(**gdal_warp_options)
-        gdal.PushErrorHandler(custom_error_handler)
-        pDataset_warp = gdal.Warp("", aFilename_source_raster, options=pWrapOption)
-        gdal.PopErrorHandler()
+        try:
+            pDataset_warp = _warp_with_cutline(
+                polygon_to_clip, srs_cutline, gdal_warp_options
+            )
+        except Exception as e_warp:
+            if used_polar:
+                logger.warning(
+                    f"Polar warp failed for feature {iCellid} ({e_warp}); falling back to base projection"
+                )
+                pDataset_warp = _warp_with_cutline(
+                    polygon, srs_mesh, base_warp_options, suffix="_fallback"
+                )
+            else:
+                raise
 
         if pDataset_warp is None:
             return (
@@ -1068,16 +1162,30 @@ def _process_task(
                 f"Failed to create geometry from WKT for feature {cellid}",
             )
 
-        if not pPolygon.IsValid():
-            logger.warning(f"Invalid geometry for feature {cellid}, attempting to fix")
-            pPolygon = pPolygon.Buffer(0)  # Attempt to fix invalid geometry
+        is_cap, _ = is_polar_cap_polygon(pPolygon)
+        if not is_cap and (
+            not pPolygon.IsValid() or pPolygon.GetGeometryName() == "GEOMETRYCOLLECTION"
+        ):
             if not pPolygon.IsValid():
+                logger.warning(
+                    f"Invalid geometry for feature {cellid}, attempting to fix"
+                )
+            valid_polys = _extract_valid_polygons(pPolygon)
+            if not valid_polys:
                 return (
                     feature_idx,
                     cellid,
                     False,
                     f"Cannot fix invalid geometry for feature {cellid}",
                 )
+            if len(valid_polys) == 1:
+                pPolygon = valid_polys[0]
+            else:
+                mp = ogr.Geometry(ogr.wkbMultiPolygon)
+                for poly_part in valid_polys:
+                    mp.AddGeometry(poly_part)
+                pPolygon = mp
+            wkt = pPolygon.ExportToWkt()
 
         sGeometry_type = pPolygon.GetGeometryName()
 
@@ -1680,8 +1788,20 @@ def run_remap(
         pPixelHeight = dTarget_res
 
     # create a polygon feature to save the output
+    # Use wkbUnknown when multipolygons are present (except ESRI Shapefile, which
+    # stores both Polygon and MultiPolygon under wkbPolygon) so drivers like
+    # GeoJSON/FlatGeobuf/GPKG preserve MultiPolygon geometries cleanly.
     pDataset_out = pDriver_vector.CreateDataSource(sFilename_target_mesh)
-    pLayer_out = pDataset_out.CreateLayer("uraster", pSpatialRef_target, ogr.wkbPolygon)
+    has_multipolygon = any(
+        isinstance(wkt, str) and wkt.lstrip().upper().startswith("MULTIPOLYGON")
+        for _, wkt in aPolygon
+    )
+    out_geom_type = (
+        ogr.wkbUnknown
+        if has_multipolygon and pDriver_vector.GetName() != "ESRI Shapefile"
+        else ogr.wkbPolygon
+    )
+    pLayer_out = pDataset_out.CreateLayer("uraster", pSpatialRef_target, out_geom_type)
     pLayer_defn_out = pLayer_out.GetLayerDefn()
     pFeature_out = ogr.Feature(pLayer_defn_out)
 
@@ -1862,8 +1982,10 @@ def run_remap(
             try:
                 # write feature geometry and attributes to output layer
                 pFeature_out = ogr.Feature(pLayer_defn_out)
-                # set geometry from WKT
+                # set geometry from WKT (flatten to 2D to match 2D output layer)
                 geom = ogr.CreateGeometryFromWkt(aPolygon[feature_idx][1])
+                if geom is not None:
+                    geom.FlattenTo2D()
                 pFeature_out.SetGeometry(geom)
                 pFeature_out.SetField(sField_unique_id, int(cellid))
                 pFeature_out.SetField("area", aArea[feature_idx])
@@ -1914,8 +2036,10 @@ def run_remap(
                 try:
                     # write feature geometry and attributes to output layer
                     pFeature_out = ogr.Feature(pLayer_defn_out)
-                    # set geometry from WKT
+                    # set geometry from WKT (flatten to 2D to match 2D output layer)
                     geom = ogr.CreateGeometryFromWkt(aPolygon[feature_idx][1])
+                    if geom is not None:
+                        geom.FlattenTo2D()
                     pFeature_out.SetGeometry(geom)
                     pFeature_out.SetField(sField_unique_id, int(cellid))
                     pFeature_out.SetField("area", aArea[feature_idx])

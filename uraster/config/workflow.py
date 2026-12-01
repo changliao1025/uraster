@@ -84,6 +84,15 @@ class URasterWorkflow:
         focus_coords = cfg.get("focus_coordinates")
         lon_focus = focus_coords[0] if focus_coords else None
         lat_focus = focus_coords[1] if focus_coords else None
+        raw_win = cfg.get("window_size")
+        window_size = (
+            (int(raw_win[0]), int(raw_win[1]))
+            if isinstance(raw_win, (list, tuple)) and len(raw_win) == 2
+            else (800, 600)
+        )
+        image_scale = (
+            float(cfg["image_scale"]) if cfg.get("image_scale") is not None else 1.0
+        )
 
         # Source mesh
         mesh_img = cfg.get("source_mesh_image")
@@ -98,6 +107,8 @@ class URasterWorkflow:
                     sFilename_out=out_mesh,
                     dLongitude_focus_in=lon_focus,
                     dLatitude_focus_in=lat_focus,
+                    window_size_in=window_size,
+                    dImage_scale_in=image_scale,
                 )
             except Exception as e:
                 logger.warning(f"Could not render source mesh visualization: {e}")
@@ -117,6 +128,8 @@ class URasterWorkflow:
                     sColormap=colormap,
                     dLongitude_focus_in=lon_focus,
                     dLatitude_focus_in=lat_focus,
+                    window_size_in=window_size,
+                    dImage_scale_in=image_scale,
                 )
             except Exception as e:
                 logger.warning(f"Could not render target mesh visualization: {e}")
@@ -136,6 +149,8 @@ class URasterWorkflow:
                     sColormap=colormap,
                     dLongitude_focus_in=lon_focus,
                     dLatitude_focus_in=lat_focus,
+                    window_size_in=window_size,
+                    dImage_scale_in=image_scale,
                     iFlag_create_animation=True,
                     iAnimation_frames=360,
                     sAnimation_format=anim_format,

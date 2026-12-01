@@ -33,5 +33,5 @@ visualization:
   colormap: "terrain"
   source_mesh_image: "mesh.jpg"
   target_mesh_image: "uraster.png"
-  animation: "uraster.mp4"
-  focus_coordinates: [-75.0, 39.0]   # Delaware area focus
+  window_size: [1600, 1200]
+  image_scale: 2.0
