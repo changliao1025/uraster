@@ -103,7 +103,7 @@ def _determine_optimal_resampling(
     dPixelWidth: float,
     dPixelHeight: float,
     iFlag_verbose_in: bool = False,
-    dResolution_ratio_threshold: float = 3.0,
+    dResolution_ratio_threshold: float = 2.0,
     is_geographic: bool = True,
     dLinear_units: float = 1.0,
 ) -> Tuple[bool, Optional[float]]:
@@ -127,7 +127,7 @@ def _determine_optimal_resampling(
             Default is False.
         dResolution_ratio_threshold (float, optional): Minimum desired ratio of
             mesh cell size to raster pixel size. If ``mesh / raster < threshold``,
-            upfront nearest-neighbor resampling is recommended. Default is 3.0.
+            upfront nearest-neighbor resampling is recommended. Default is 2.0.
         is_geographic (bool, optional): If True, raster coordinates are in degrees.
             Default is True.
         dLinear_units (float, optional): Linear units scale factor for projected raster

@@ -1023,6 +1023,7 @@ def rebuild_mesh_topology(
                     else:
                         current_cellid = len(aCellID)
 
+                    dArea_total = 0.0
                     for iPart in range(pGeometry.GetGeometryCount()):
                         pPolygon_part = pGeometry.GetGeometryRef(iPart)
                         if pPolygon_part is None:
@@ -1045,17 +1046,16 @@ def rebuild_mesh_topology(
                             lats_part = aCoord_part[:, 1]
                             lons_list.append(lons_part)
                             lats_list.append(lats_part)
-                            # Calculate polygon area for this part
+                            # Accumulate total area across all parts of this multipolygon
                             try:
                                 dArea_part = calculate_polygon_area(
                                     lons_part, lats_part
                                 )
-                                aArea_list.append(dArea_part)
+                                dArea_total += dArea_part
                             except Exception as area_error:
                                 logger.warning(
                                     f"Could not calculate area for multipolygon part {iPart} in feature {iFeature_index}: {area_error}"
                                 )
-                                aArea_list.append(0.0)
                             # Add cell ID for this part
                             aCellID.append(current_cellid)
                             multipolygon_processed = True
@@ -1063,7 +1063,9 @@ def rebuild_mesh_topology(
                             logger.warning(
                                 f"Failed to extract coordinates from multipolygon part {iPart} in feature {iFeature_index}"
                             )
-                    if not multipolygon_processed:
+                    if multipolygon_processed:
+                        aArea_list.append(dArea_total)
+                    else:
                         logger.warning(
                             f"No valid parts found in multipolygon feature {iFeature_index}"
                         )
