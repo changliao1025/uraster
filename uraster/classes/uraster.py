@@ -94,10 +94,12 @@ class URaster:
         self.dArea_max = None
         self.dArea_mean = None
 
-        # Resolution comparison threshold (ratio of mesh to raster resolution)
-        # If mesh cells are within this factor of raster resolution, use weighted averaging
-        # mesh resolution < 3x raster resolution triggers weighted avg
-        self.dResolution_ratio_threshold = 3.0
+        # Resolution comparison threshold (ratio of mesh to raster resolution).
+        # If mesh_size / raster_res < threshold, source rasters are resampled
+        # finer using nearest-neighbor before extraction.
+        self.dResolution_ratio_threshold = float(
+            aConfig.get("dResolution_ratio_threshold", 3.0)
+        )
 
         # Validate configuration
         if self.iFlag_remap_method not in [1, 2, 3]:
@@ -1305,6 +1307,7 @@ class URaster:
                 n_workers=self.n_workers,
                 iFlag_polar_in=self.iFlag_polar,
                 dLatitude_polar_threshold=self.dLatitude_polar_threshold,
+                dResolution_ratio_threshold=self.dResolution_ratio_threshold,
             )
 
     def extract_raster_data(
@@ -1347,12 +1350,13 @@ class URaster:
             sFilename_source_mesh=sFilename_source_mesh,
             aFilename_source_raster=aFilename_source_raster,
             dArea_min=self.dArea_min,
-            iFlag_remap_method=self.iFlag_remap_method or 1,
+            iFlag_remap_method_in=self.iFlag_remap_method or 1,
             sField_unique_id=field_id,
             n_workers=workers,
             iFlag_verbose_in=iFlag_verbose_in,
             iFlag_polar_in=self.iFlag_polar,
             dLatitude_polar_threshold=self.dLatitude_polar_threshold,
+            dResolution_ratio_threshold=self.dResolution_ratio_threshold,
         )
 
     def visualize_raster(self, sFilename_out=None, iFlag_verbose_in=False):

@@ -106,35 +106,41 @@ def _determine_optimal_resampling(
     dResolution_ratio_threshold: float = 3.0,
     is_geographic: bool = True,
     dLinear_units: float = 1.0,
-) -> Tuple[str, int]:
+) -> Tuple[bool, Optional[float]]:
     """
-    Determine optimal resampling method based on mesh and raster resolution comparison.
+    Determine whether the source raster is too coarse relative to the mesh and
+    should be resampled to a finer resolution (using nearest-neighbor resampling)
+    prior to extraction.
 
-    Compares the characteristic mesh cell size with raster resolution to decide
-    whether to use nearest neighbor (when raster is much finer) or weighted
-    averaging (when mesh and raster resolutions are comparable).
+    Compares the characteristic mesh cell size (sqrt(dArea_min), in meters) with
+    the raster pixel resolution (converted to meters based on CRS). When the
+    mesh-to-raster resolution ratio is below ``dResolution_ratio_threshold``
+    (default 3.0), returns ``(True, target_res)`` so the caller can resample the
+    raster upfront via nearest-neighbor resampling to ``target_res`` (in native
+    raster units) before extraction.
 
     Args:
-        dArea_min (float): Minimum area of mesh cells in square meters (or CRS units squared)
-        dPixelWidth (float): Raster pixel width in degrees (or CRS units)
-        dPixelHeight (float): Raster pixel height in degrees (absolute value, or CRS units)
-        iFlag_verbose_in (bool, optional): If True, print detailed progress messages.
-            If False, only print error messages. Default is False.
-        dResolution_ratio_threshold (float, optional): Threshold ratio for switching
-            to weighted averaging. Default is 3.0.
-        is_geographic (bool, optional): If True, raster coordinates are in degrees
-            and mesh area is in square meters. Default is True.
+        dArea_min (float): Minimum area of mesh cells in square meters.
+        dPixelWidth (float): Raster pixel width in native CRS units (degrees or linear).
+        dPixelHeight (float): Raster pixel height in native CRS units (absolute value).
+        iFlag_verbose_in (bool, optional): If True, log detailed resolution analysis.
+            Default is False.
+        dResolution_ratio_threshold (float, optional): Minimum desired ratio of
+            mesh cell size to raster pixel size. If ``mesh / raster < threshold``,
+            upfront nearest-neighbor resampling is recommended. Default is 3.0.
+        is_geographic (bool, optional): If True, raster coordinates are in degrees.
+            Default is True.
         dLinear_units (float, optional): Linear units scale factor for projected raster
             (meters per unit, e.g. 1.0 for meters, 0.3048 for feet). Default is 1.0.
 
     Returns:
-        Tuple[str, int]: (resample_method_string, resample_method_code)
-            - resample_method_string: 'near' or 'average'
-            - resample_method_code: integer code (1 for nearest, 3 for average)
+        Tuple[bool, Optional[float]]: ``(bNeed_resample, dTarget_res)``
+            - ``bNeed_resample``: True if raster should be resampled finer with ``near``.
+            - ``dTarget_res``: Target pixel size in native raster units (or None if no
+              resampling is needed).
 
     Raises:
-        ValueError: If input parameters are invalid
-        ZeroDivisionError: If raster resolution is zero
+        ValueError: If input parameters are invalid.
     """
     # Input validation
     if not isinstance(dArea_min, (int, float)) or dArea_min <= 0:
@@ -161,15 +167,17 @@ def _determine_optimal_resampling(
         # Use the coarser of the two raster dimensions
         dRaster_resolution = max(abs(dPixelWidth), abs(dPixelHeight))
 
+        factor = dLinear_units if dLinear_units > 0 else 1.0
         if is_geographic:
             dRaster_resolution_m = degree_to_meter(dRaster_resolution)
-            dMesh_characteristic_size_deg = meter_to_degree(dMesh_characteristic_size_m)
-            dResolution_ratio = dMesh_characteristic_size_m / dRaster_resolution_m
+            dMesh_characteristic_size_units = meter_to_degree(
+                dMesh_characteristic_size_m
+            )
         else:
-            factor = dLinear_units if dLinear_units > 0 else 1.0
             dRaster_resolution_m = dRaster_resolution * factor
-            dMesh_characteristic_size_deg = dMesh_characteristic_size_m / factor
-            dResolution_ratio = dMesh_characteristic_size_m / dRaster_resolution_m
+            dMesh_characteristic_size_units = dMesh_characteristic_size_m / factor
+
+        dResolution_ratio = dMesh_characteristic_size_m / dRaster_resolution_m
 
         if iFlag_verbose_in:
             logger.info("=" * 60)
@@ -179,54 +187,48 @@ def _determine_optimal_resampling(
                     f"  Raster resolution: {dRaster_resolution:.6f} degrees ({dRaster_resolution_m/1000.0:.2f} km at equator)"
                 )
                 logger.info(
-                    f"  Mesh characteristic size: {dMesh_characteristic_size_deg:.6f} degrees ({dMesh_characteristic_size_m/1000.0:.2f} km at equator)"
+                    f"  Mesh characteristic size: {dMesh_characteristic_size_units:.6f} degrees ({dMesh_characteristic_size_m/1000.0:.2f} km at equator)"
                 )
             else:
-                logger.info(f"  Raster resolution: {dRaster_resolution:.2f} m")
                 logger.info(
-                    f"  Mesh characteristic size: {dMesh_characteristic_size_m:.2f} m"
+                    f"  Raster resolution: {dRaster_resolution:.2f} units ({dRaster_resolution_m:.2f} m)"
+                )
+                logger.info(
+                    f"  Mesh characteristic size: {dMesh_characteristic_size_units:.2f} units ({dMesh_characteristic_size_m:.2f} m)"
                 )
             logger.info(f"  Resolution ratio (mesh/raster): {dResolution_ratio:.2f}")
-            logger.info(
-                f"  Threshold for weighted averaging: {dResolution_ratio_threshold:.2f}"
-            )
+            logger.info(f"  Minimum ratio threshold: {dResolution_ratio_threshold:.2f}")
 
-        # Decision logic
+        # Decision logic: if raster is too coarse compared to mesh, resample raster
+        # finer using nearest-neighbor before extraction.
         if dResolution_ratio < dResolution_ratio_threshold:
-            # Mesh cells are comparable to or smaller than raster resolution
-            # Use weighted averaging to properly capture sub-pixel variations
-            recommended_method = "average"
-            recommended_code = 3
-            if iFlag_verbose_in:
-                logger.warning(
-                    f"Mesh resolution is close to raster resolution (ratio: {dResolution_ratio:.2f})"
-                )
-                logger.warning("Switching to WEIGHTED AVERAGING (average) for accuracy")
-                logger.warning(
-                    "Consider using higher resolution raster data for better results"
-                )
-        else:
-            # Raster is much finer than mesh - nearest neighbor is appropriate
-            recommended_method = "near"
-            recommended_code = 1
+            target_res_m = dMesh_characteristic_size_m / dResolution_ratio_threshold
+            if is_geographic:
+                target_res_units = meter_to_degree(target_res_m)
+            else:
+                target_res_units = target_res_m / factor
+
+            dTarget_res = min(abs(dPixelWidth), abs(dPixelHeight), target_res_units)
             if iFlag_verbose_in:
                 logger.info(
-                    f"Raster is significantly finer than mesh (ratio: {dResolution_ratio:.2f})"
+                    f"Raster is too coarse relative to mesh (ratio: {dResolution_ratio:.2f} < {dResolution_ratio_threshold:.2f}); "
+                    f"will resample raster to {dTarget_res:.6f} using NEAREST NEIGHBOR before extraction"
                 )
-                logger.info(
-                    "Using NEAREST NEIGHBOR resampling (sufficient for this resolution ratio)"
-                )
+                logger.info("=" * 60)
+            return True, float(dTarget_res)
 
         if iFlag_verbose_in:
+            logger.info(
+                f"Raster resolution is sufficient relative to mesh (ratio: {dResolution_ratio:.2f} >= {dResolution_ratio_threshold:.2f}); "
+                "no upfront resampling needed"
+            )
             logger.info("=" * 60)
-
-        return recommended_method, recommended_code
+        return False, None
 
     except Exception as e:
         logger.error(f"Error in _determine_optimal_resampling: {e}")
         logger.error(f"Traceback: {traceback.format_exc()}")
-        # Return safe default
-        return "near", 1
+        return False, None
 
 
 def _extract_valid_polygons(geom: ogr.Geometry) -> List[ogr.Geometry]:
@@ -1489,6 +1491,7 @@ def run_remap(
     n_workers=None,
     iFlag_polar_in=0,
     dLatitude_polar_threshold=DEFAULT_POLAR_LATITUDE_THRESHOLD,
+    dResolution_ratio_threshold=3.0,
 ):
     """
     Perform zonal statistics by clipping raster data to mesh polygons.
@@ -1657,49 +1660,22 @@ def run_remap(
     else:
         pSpatialRef_target.ImportFromEPSG(4326)
 
-    # Determine optimal resampling method based on resolution comparison
-    # This will override iFlag_remap_method if mesh resolution is too coarse
-    sRemap_method_auto, iRemap_method_auto = _determine_optimal_resampling(
-        dArea_min,
-        dPixelWidth,
-        abs(pPixelHeight),
-        iFlag_verbose_in,
-        is_geographic=is_raster_geographic,
-        dLinear_units=raster_linear_units,
-    )
-
-    # Use automatically determined method if it's more conservative than user setting
-    # Priority: weighted averaging > nearest neighbor (except for discrete data)
-    # Note: Do not override if multiple tiles are provided, as average resampling across
-    # tile seams in GDAL Warp can produce boundary artifacts.
-    if (
-        iRemap_method_auto == 3
-        and iFlag_remap_method != 3
-        and not iFlag_discrete_in
-        and len(aFilename_source_raster) == 1
-    ):
-        logger.warning(
-            f"Overriding user remap method ({iFlag_remap_method}) with automatic selection (3 - weighted average)"
-        )
-        logger.warning("This is necessary due to mesh/raster resolution compatibility")
-        sRemap_method = sRemap_method_auto
+    # Map user-specified remap method to GDAL Warp resampling algorithm
+    if iFlag_remap_method == 1:
+        sRemap_method = "near"
+    elif iFlag_remap_method == 2:
+        sRemap_method = "bilinear"
+    elif iFlag_remap_method == 3:
+        sRemap_method = "average"
     else:
-        # Use user's preferred method
-        if iFlag_remap_method == 1:
-            sRemap_method = "near"
-        elif iFlag_remap_method == 2:
-            sRemap_method = "near"
-        elif iFlag_remap_method == 3:
-            sRemap_method = "average"
-        else:
-            sRemap_method = "near"
-        if iFlag_verbose_in:
-            logger.info(f"Using user-specified remap method: {sRemap_method}")
+        sRemap_method = "near"
+    if iFlag_verbose_in:
+        logger.info(f"Using remap method: {sRemap_method}")
 
-    # Check if raster resolution is coarser than mesh cell resolution.
-    # When raster pixels are larger than mesh cells, mesh cells fall between source pixel
-    # centers. Resampling the raster to a higher resolution upfront ensures every mesh cell
-    # contains pixel centers and receives valid data.
+    # Check if raster resolution is too coarse compared to mesh cell resolution.
+    # When mesh/raster resolution ratio < dResolution_ratio_threshold, resample the
+    # source raster upfront to a finer resolution using nearest-neighbor resampling
+    # so every mesh cell contains sufficient pixel centers before extraction.
     dMesh_characteristic_size = np.sqrt(dArea_min)
     dRaster_resolution = max(abs(dPixelWidth), abs(pPixelHeight))
 
@@ -1712,36 +1688,34 @@ def run_remap(
             dMesh_characteristic_size / raster_linear_units
         )
 
+    bNeed_resample, dTarget_res = _determine_optimal_resampling(
+        dArea_min,
+        dPixelWidth,
+        abs(pPixelHeight),
+        iFlag_verbose_in,
+        dResolution_ratio_threshold=dResolution_ratio_threshold,
+        is_geographic=is_raster_geographic,
+        dLinear_units=raster_linear_units,
+    )
+
     aFilename_to_process = list(aFilename_source_raster)
     aTemporary_resampled_files = []
 
-    if dRaster_resolution_meter > dMesh_characteristic_size:
-        if is_raster_geographic:
-            dTarget_res = min(
-                abs(dPixelWidth),
-                abs(pPixelHeight),
-                meter_to_degree(dMesh_characteristic_size / 2.0),
-            )
-        else:
-            dTarget_res = min(
-                abs(dPixelWidth),
-                abs(pPixelHeight),
-                (dMesh_characteristic_size / 2.0) / raster_linear_units,
-            )
-
+    if bNeed_resample and dTarget_res is not None:
         sResample_alg = "near"
 
         if iFlag_verbose_in:
             if is_raster_geographic:
                 logger.info(
                     f"Raster resolution ({dRaster_resolution:.6f} deg / {dRaster_resolution_meter:.1f} m) "
-                    f"is coarser than mesh ({dMesh_characteristic_size_units:.6f} deg / {dMesh_characteristic_size:.1f} m). "
-                    f"Resampling source raster to {dTarget_res:.6f} degrees via pyearth.resample_raster before remapping..."
+                    f"is too coarse for mesh ({dMesh_characteristic_size_units:.6f} deg / {dMesh_characteristic_size:.1f} m). "
+                    f"Resampling source raster to {dTarget_res:.6f} degrees via pyearth.resample_raster (near) before extraction..."
                 )
             else:
                 logger.info(
-                    f"Raster resolution ({dRaster_resolution:.2f} units / {dRaster_resolution_meter:.1f} m) is coarser than mesh ({dMesh_characteristic_size_units:.2f} units / {dMesh_characteristic_size:.1f} m). "
-                    f"Resampling source raster to {dTarget_res:.2f} units via pyearth.resample_raster before remapping..."
+                    f"Raster resolution ({dRaster_resolution:.2f} units / {dRaster_resolution_meter:.1f} m) "
+                    f"is too coarse for mesh ({dMesh_characteristic_size_units:.2f} units / {dMesh_characteristic_size:.1f} m). "
+                    f"Resampling source raster to {dTarget_res:.2f} units via pyearth.resample_raster (near) before extraction..."
                 )
 
         aFilename_to_process = []
@@ -1786,6 +1760,11 @@ def run_remap(
 
         dPixelWidth = dTarget_res
         pPixelHeight = dTarget_res
+        dRaster_resolution_meter = (
+            degree_to_meter(dTarget_res)
+            if is_raster_geographic
+            else dTarget_res * raster_linear_units
+        )
 
     # create a polygon feature to save the output
     # Use wkbUnknown when multipolygons are present (except ESRI Shapefile, which
@@ -2209,6 +2188,7 @@ def extract_raster_by_mesh(
     iFlag_verbose_in: bool = False,
     iFlag_polar_in: int = 0,
     dLatitude_polar_threshold: float = DEFAULT_POLAR_LATITUDE_THRESHOLD,
+    dResolution_ratio_threshold: float = 3.0,
 ) -> Dict[Union[int, str], np.ndarray]:
     """
     Extract raw valid raster pixel arrays for each polygon in the mesh.
@@ -2343,28 +2323,14 @@ def extract_raster_by_mesh(
     else:
         pSpatialRef_target.ImportFromEPSG(4326)
 
-    sRemap_method_auto, iRemap_method_auto = _determine_optimal_resampling(
-        dArea_min,
-        dPixelWidth,
-        abs(pPixelHeight),
-        iFlag_verbose_in,
-        is_geographic=is_raster_geographic,
-        dLinear_units=raster_linear_units,
-    )
-
-    if (
-        iRemap_method_auto == 3
-        and iFlag_remap_method != 3
-        and len(aFilename_source_raster) == 1
-    ):
-        sRemap_method = sRemap_method_auto
+    if iFlag_remap_method == 1:
+        sRemap_method = "near"
+    elif iFlag_remap_method == 2:
+        sRemap_method = "bilinear"
+    elif iFlag_remap_method == 3:
+        sRemap_method = "average"
     else:
-        if iFlag_remap_method in (1, 2):
-            sRemap_method = "near"
-        elif iFlag_remap_method == 3:
-            sRemap_method = "average"
-        else:
-            sRemap_method = "near"
+        sRemap_method = "near"
 
     dMesh_characteristic_size = np.sqrt(dArea_min)
     dRaster_resolution = max(abs(dPixelWidth), abs(pPixelHeight))
@@ -2378,23 +2344,22 @@ def extract_raster_by_mesh(
             dMesh_characteristic_size / raster_linear_units
         )
 
+    bNeed_resample, dTarget_res = _determine_optimal_resampling(
+        dArea_min,
+        dPixelWidth,
+        abs(pPixelHeight),
+        iFlag_verbose_in,
+        dResolution_ratio_threshold=dResolution_ratio_threshold,
+        is_geographic=is_raster_geographic,
+        dLinear_units=raster_linear_units,
+    )
+
     aFilename_to_process = list(aFilename_source_raster)
     aTemporary_resampled_files = []
 
-    if dRaster_resolution_meter > dMesh_characteristic_size:
-        if is_raster_geographic:
-            dTarget_res = min(
-                abs(dPixelWidth),
-                abs(pPixelHeight),
-                meter_to_degree(dMesh_characteristic_size / 2.0),
-            )
-        else:
-            dTarget_res = min(
-                abs(dPixelWidth),
-                abs(pPixelHeight),
-                (dMesh_characteristic_size / 2.0) / raster_linear_units,
-            )
+    if bNeed_resample and dTarget_res is not None:
         sResample_alg = "near"
+        aFilename_to_process = []
         base_dir = os.path.dirname(os.path.abspath(sFilename_source_mesh))
 
         for idx_r, sFilename_r in enumerate(aFilename_source_raster):
@@ -2431,6 +2396,11 @@ def extract_raster_by_mesh(
 
         dPixelWidth = dTarget_res
         pPixelHeight = dTarget_res
+        dRaster_resolution_meter = (
+            degree_to_meter(dTarget_res)
+            if is_raster_geographic
+            else dTarget_res * raster_linear_units
+        )
 
     gdal_warp_options_base = {
         "cropToCutline": True,
