@@ -95,3 +95,56 @@ def test_empty_cell_writes_null_not_nan(
     extract.run_remap(out, mesh, [raster], _area_min(mesh), iFlag_remap_method_in=1)
     rows = read_vector(out)
     assert rows[1]["mean"] is None
+
+
+def test_coarse_varied_raster_offset_cells_close_to_area_weighted(
+    make_raster, make_grid_mesh, read_vector, tmp_path
+):
+    """
+    Verify that a coarse varied-value raster (0.5 deg) remapped onto offset finer
+    mesh cells (0.12 deg) that cross pixel boundaries closely matches exact
+    area-weighted means (catching non-integer subdivision and ALL_TOUCHED bias).
+    """
+    rng = np.random.default_rng(42)
+    values = rng.uniform(0.0, 100.0, size=(4, 4))  # 0.5 deg pixels over [0, 2] x [0, 2]
+    raster = make_raster(
+        tmp_path / "varied_coarse.tif", values=values, bbox=(0.0, 0.0, 2.0, 2.0)
+    )
+    # 10x10 grid of 0.12 deg cells offset inside [0.1, 1.3] x [0.1, 1.3]
+    # so many cells straddle 0.5 deg and 1.0 deg pixel boundaries
+    mesh = make_grid_mesh(
+        tmp_path / "offset_mesh.geojson", bbox=(0.1, 0.1, 1.3, 1.3), nrows=10, ncols=10
+    )
+    out = str(tmp_path / "out_offset.geojson")
+    extract.run_remap(out, mesh, [raster], _area_min(mesh), iFlag_remap_method_in=1)
+    rows = read_vector(out)
+    assert len(rows) == 100
+
+    # Compute exact planar area-weighted mean for each cell
+    errors = []
+    for cid, row in rows.items():
+        assert row["mean"] is not None and not np.isnan(row["mean"])
+        geom = row["__geom__"]
+        minx, maxx, miny, maxy = geom.GetEnvelope()
+        weighted_sum = 0.0
+        total_area = 0.0
+        for r_idx in range(4):
+            py_top = 2.0 - r_idx * 0.5
+            py_bot = py_top - 0.5
+            oy = max(0.0, min(maxy, py_top) - max(miny, py_bot))
+            if oy <= 0.0:
+                continue
+            for c_idx in range(4):
+                px_left = c_idx * 0.5
+                px_right = px_left + 0.5
+                ox = max(0.0, min(maxx, px_right) - max(minx, px_left))
+                if ox <= 0.0:
+                    continue
+                area_ov = ox * oy
+                weighted_sum += values[r_idx, c_idx] * area_ov
+                total_area += area_ov
+        exact_mean = weighted_sum / total_area
+        errors.append(row["mean"] - exact_mean)
+
+    rmse = float(np.sqrt(np.mean(np.square(errors))))
+    assert rmse < 2.5, f"RMSE {rmse:.2f} too high compared to exact area-weighted mean"

@@ -9,7 +9,7 @@ dependencies:
   - pooch
   - pyyaml
   - tqdm
-  - pyearth>=0.2.6
+  - pyearth>=0.2.7
   - pyearthviz3d>=0.1.5
   - pyearthmesh>=0.1.3
   - pip:

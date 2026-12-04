@@ -98,7 +98,7 @@ class URaster:
         # If mesh_size / raster_res < threshold, source rasters are resampled
         # finer using nearest-neighbor before extraction.
         self.dResolution_ratio_threshold = float(
-            aConfig.get("dResolution_ratio_threshold", 3.0)
+            aConfig.get("dResolution_ratio_threshold", 2.0)
         )
 
         # Validate configuration

@@ -115,9 +115,10 @@ def _determine_optimal_resampling(
     Compares the characteristic mesh cell size (sqrt(dArea_min), in meters) with
     the raster pixel resolution (converted to meters based on CRS). When the
     mesh-to-raster resolution ratio is below ``dResolution_ratio_threshold``
-    (default 3.0), returns ``(True, target_res)`` so the caller can resample the
-    raster upfront via nearest-neighbor resampling to ``target_res`` (in native
-    raster units) before extraction.
+    (default 2.0), computes an integer subdivision factor
+    ``k = ceil(pixel_size / target_size)`` so each source pixel splits into
+    exactly ``k x k`` sub-pixels with aligned pixel edges, returning
+    ``(True, pixel_size / k)``.
 
     Args:
         dArea_min (float): Minimum area of mesh cells in square meters.
@@ -200,19 +201,26 @@ def _determine_optimal_resampling(
             logger.info(f"  Minimum ratio threshold: {dResolution_ratio_threshold:.2f}")
 
         # Decision logic: if raster is too coarse compared to mesh, resample raster
-        # finer using nearest-neighbor before extraction.
-        if dResolution_ratio < dResolution_ratio_threshold:
+        # finer using nearest-neighbor before extraction with a whole-number
+        # subdivision factor k so every source pixel splits into exactly k x k
+        # sub-pixels with aligned boundaries (preserving discrete class fractions
+        # and avoiding tie-breaking bias).
+        # Use a small relative tolerance (1e-3) so exact-multiple geographic grids
+        # (e.g., 1.0 deg cell over 0.5 deg pixels where spherical cos(lat) makes
+        # ratio ~1.99996) do not spuriously trigger resampling.
+        if dResolution_ratio < dResolution_ratio_threshold * (1.0 - 1e-3):
             target_res_m = dMesh_characteristic_size_m / dResolution_ratio_threshold
             if is_geographic:
                 target_res_units = meter_to_degree(target_res_m)
             else:
                 target_res_units = target_res_m / factor
 
-            dTarget_res = min(abs(dPixelWidth), abs(dPixelHeight), target_res_units)
+            k = max(2, int(np.ceil(dRaster_resolution / target_res_units)))
+            dTarget_res = dRaster_resolution / k
             if iFlag_verbose_in:
                 logger.info(
                     f"Raster is too coarse relative to mesh (ratio: {dResolution_ratio:.2f} < {dResolution_ratio_threshold:.2f}); "
-                    f"will resample raster to {dTarget_res:.6f} using NEAREST NEIGHBOR before extraction"
+                    f"will resample raster by integer factor {k}x to {dTarget_res:.6f} using NEAREST NEIGHBOR before extraction"
                 )
                 logger.info("=" * 60)
             return True, float(dTarget_res)
@@ -485,21 +493,39 @@ def _clip_single_polygon(
                     except Exception:
                         pass
 
-        warp_start_time = time.time()
-        try:
-            pDataset_warp = _warp_with_cutline(
-                polygon_to_clip, srs_cutline, gdal_warp_options
-            )
-        except Exception as e_warp:
-            if used_polar:
-                logger.warning(
-                    f"Polar warp failed for feature {iCellid} ({e_warp}); falling back to base projection"
-                )
-                pDataset_warp = _warp_with_cutline(
-                    polygon, srs_mesh, base_warp_options, suffix="_fallback"
-                )
+        def _extract_valid(ds_warp):
+            if ds_warp is None:
+                return None
+            arr_clip = ds_warp.ReadAsArray()
+            if arr_clip is None or arr_clip.size == 0:
+                return np.array([], dtype=np.float32)
+            arr_copy = arr_clip.copy()
+            if isinstance(dMissing_value, (int, float)) and np.isnan(dMissing_value):
+                mask = ~np.isnan(arr_copy)
             else:
+                mask = arr_copy != dMissing_value
+            return arr_copy[mask]
+
+        def _run_warp(warp_opts_cur, warp_opts_base_cur, suffix=""):
+            try:
+                return _warp_with_cutline(
+                    polygon_to_clip, srs_cutline, warp_opts_cur, suffix=suffix
+                )
+            except Exception as e_warp:
+                if used_polar:
+                    logger.warning(
+                        f"Polar warp failed for feature {iCellid} ({e_warp}); falling back to base projection"
+                    )
+                    return _warp_with_cutline(
+                        polygon,
+                        srs_mesh,
+                        warp_opts_base_cur,
+                        suffix=f"{suffix}_fallback",
+                    )
                 raise
+
+        warp_start_time = time.time()
+        pDataset_warp = _run_warp(gdal_warp_options, base_warp_options)
 
         if pDataset_warp is None:
             return (
@@ -509,7 +535,27 @@ def _clip_single_polygon(
                 f"GDAL Warp failed for feature {iCellid}",
             )
 
-        aData_clip = pDataset_warp.ReadAsArray()
+        valid_data = _extract_valid(pDataset_warp)
+
+        # Fallback: if pixel-center clipping returned no valid pixels (e.g. a narrow
+        # cell falling between pixel centers), retry once with CUTLINE_ALL_TOUCHED=TRUE.
+        if valid_data is not None and valid_data.size == 0:
+            cur_warp_opts = gdal_warp_options.get("warpOptions") or []
+            if "CUTLINE_ALL_TOUCHED=TRUE" not in cur_warp_opts:
+                pDataset_warp = None
+                opts_touched = gdal_warp_options.copy()
+                opts_touched["warpOptions"] = ["CUTLINE_ALL_TOUCHED=TRUE"]
+                base_touched = base_warp_options.copy()
+                base_touched["warpOptions"] = ["CUTLINE_ALL_TOUCHED=TRUE"]
+                try:
+                    pDataset_warp = _run_warp(
+                        opts_touched, base_touched, suffix="_alltouched"
+                    )
+                    if pDataset_warp is not None:
+                        valid_data = _extract_valid(pDataset_warp)
+                except Exception:
+                    pass
+
         warp_duration = time.time() - warp_start_time
 
         if iFlag_verbose_in:
@@ -517,22 +563,9 @@ def _clip_single_polygon(
                 f"GDAL Warp completed for feature {iCellid} in {warp_duration:.2f} seconds"
             )
 
-        if aData_clip is None or aData_clip.size == 0:
-            return (
-                iFeature_idx,
-                iCellid,
-                True,
-                np.array([], dtype=np.float32),
-            )
+        if valid_data is None:
+            valid_data = np.array([], dtype=np.float32)
 
-        aData_clip_copy = aData_clip.copy()
-
-        if isinstance(dMissing_value, (int, float)) and np.isnan(dMissing_value):
-            valid_mask = ~np.isnan(aData_clip_copy)
-        else:
-            valid_mask = aData_clip_copy != dMissing_value
-
-        valid_data = aData_clip_copy[valid_mask]
         return iFeature_idx, iCellid, True, valid_data
 
     except Exception as e:
@@ -1491,7 +1524,7 @@ def run_remap(
     n_workers=None,
     iFlag_polar_in=0,
     dLatitude_polar_threshold=DEFAULT_POLAR_LATITUDE_THRESHOLD,
-    dResolution_ratio_threshold=3.0,
+    dResolution_ratio_threshold=2.0,
 ):
     """
     Perform zonal statistics by clipping raster data to mesh polygons.
@@ -1830,7 +1863,7 @@ def run_remap(
         "resampleAlg": sRemap_method,
         "srcSRS": sRaster_source_srs,
         "cutlineSRS": pSpatialRef_target.ExportToWkt(),
-        "warpOptions": ["CUTLINE_ALL_TOUCHED=TRUE"],
+        "warpOptions": ["CUTLINE_ALL_TOUCHED=FALSE"],
         "dLatitude_polar_threshold": dLatitude_polar_threshold,
         "dRaster_resolution_meter": dRaster_resolution_meter,
         "is_raster_geographic": is_raster_geographic,
@@ -2160,7 +2193,7 @@ def extract_raster_by_polygon(
         "resampleAlg": "near",
         "srcSRS": sRaster_source_srs,
         "cutlineSRS": sProjection_target_wkt,
-        "warpOptions": ["CUTLINE_ALL_TOUCHED=TRUE"],
+        "warpOptions": ["CUTLINE_ALL_TOUCHED=FALSE"],
     }
 
     _, _, success, res = _clip_single_polygon(
@@ -2188,7 +2221,7 @@ def extract_raster_by_mesh(
     iFlag_verbose_in: bool = False,
     iFlag_polar_in: int = 0,
     dLatitude_polar_threshold: float = DEFAULT_POLAR_LATITUDE_THRESHOLD,
-    dResolution_ratio_threshold: float = 3.0,
+    dResolution_ratio_threshold: float = 2.0,
 ) -> Dict[Union[int, str], np.ndarray]:
     """
     Extract raw valid raster pixel arrays for each polygon in the mesh.
@@ -2411,7 +2444,7 @@ def extract_raster_by_mesh(
         "resampleAlg": sRemap_method,
         "srcSRS": sRaster_source_srs,
         "cutlineSRS": pSpatialRef_target.ExportToWkt(),
-        "warpOptions": ["CUTLINE_ALL_TOUCHED=TRUE"],
+        "warpOptions": ["CUTLINE_ALL_TOUCHED=FALSE"],
         "dLatitude_polar_threshold": dLatitude_polar_threshold,
         "dRaster_resolution_meter": dRaster_resolution_meter,
         "is_raster_geographic": is_raster_geographic,

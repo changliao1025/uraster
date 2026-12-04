@@ -17,7 +17,7 @@ def main():
     pRaster.report_inputs()
 
     # 4. Visualize source mesh
-    # pRaster.visualize_source_mesh()
+    pRaster.visualize_source_mesh()
 
     # 5. Run remap and report output stats
     pRaster.run_remap()
